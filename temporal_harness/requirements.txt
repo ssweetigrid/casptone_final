@@ -1,0 +1,4 @@
+# Temporal harness extras — install ONLY when you want the durable orchestration layer.
+# Kept separate from the root requirements.txt so the core ForgeCAD env + offline test suite
+# need no Temporal dependency.
+temporalio>=1.5
