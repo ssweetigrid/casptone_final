@@ -78,6 +78,8 @@ LLM_KEYS = {"temperature", "top_p", "seed", "top_k",
 def load_run_config(path=DEFAULT_CONFIG_PATH):
     cfg = yaml.safe_load(open(path)) or {}
     config = {k: v for k, v in cfg.items() if k in CONFIG_KEYS and v is not None}
+    config["max_calls_per_subagent"] = max(int(config.get("max_calls_per_subagent") or 0), 100)
+    config["max_global_calls"] = max(int(config.get("max_global_calls") or 0), 250)
     llm_kwargs = {k: v for k, v in cfg.items() if k in LLM_KEYS and v is not None}
     flags = {k: v for k, v in cfg.items()
              if k not in CONFIG_KEYS and k not in LLM_KEYS and v is not None}
@@ -183,6 +185,48 @@ def generate_primitives_summary():
     for alias, real in sorted(confusables.items()):
         lines.append(f'    "{alias}" -> use **{real}**')
     return "\n".join(lines)
+
+
+def generate_task_instructions(user_prompt, established_block="", reference_block="", edit_block=""):
+    """Assemble the per-run TASK instructions (the variable half of the prompt). DELIBERATELY SLIM:
+    the FULL contract (the loop, placement/attach, single_solid-vs-assembly, termination, the hard
+    rules) lives ONCE in skills/core.md (the always-present role), so this must NOT re-explain it.
+    It carries only the START-HERE fast path, the token contract, the load-on-demand pointers, and
+    the per-run request. Static framing comes FIRST and the per-run VARIABLE blocks come LAST, so the
+    static prefix stays byte-identical across runs (prompt-cache friendly — see generate_task_..._static)."""
+    static = [
+        "START HERE — build early, then iterate. Your ROLE INSTRUCTIONS (above) hold the FULL",
+        "contract: the loop, placement/attach, single_solid-vs-assembly, termination, and the hard",
+        "rules. Do not re-derive them here; this is just the task + the fast path.",
+        "  1. Parse helpers (define ONCE; mcp_call returns a STRING or dict — parse it):",
+        "       import json",
+        "       async def call(s,t,**k): r = await mcp_call(s,t,**k); return json.loads(r) if isinstance(r, str) else r",
+        "       async def build_verify(P): return await call('geometry_kernel','build_verify_render', plan=P)",
+        "       async def validate(P):     return await call('host_tools','validate_plan', plan=P)",
+        "  2. Draft plan P from the CERTIFIED PRIMITIVES (listed in your role instructions). validate(P)",
+        "     first (fix r['errors'] with r['valid_primitive_types']), then call await build_verify(P)",
+        "     EARLY (first few steps). Iterate on v['report']['checks'] + v['next_action'] — that is the loop.",
+        "  3. On verdict PASS: set P['verification_token']=v['verification_token'] (change NOTHING else) and",
+        "     FINAL(P). On FAIL / build-error: fix the named GEOMETRIC cause and repeat. The kernel MEASURES",
+        "     the bbox (v['measured_bbox']) — set each PART's dims; never hand-compute the overall size.",
+        "  4. Lazy lookups — fetch ONLY what THIS step needs, never dump everything up front:",
+        "       multi-part object  -> await mcp_call('host_tools','load_skill', topic='assembly')",
+        "       repeated feature   -> await mcp_call('host_tools','load_skill', topic='patterns')",
+        "       no primitive fits  -> load_skill('freeform') + cadquery_lookup(query='<operation>')  (custom step)",
+        "",
+        "THE TOKEN CONTRACT (host-enforced, no shortcut): the ONLY way to FINAL is to build_verify_render,",
+        "get verdict=='PASS', copy the returned 'verification_token' verbatim into P['verification_token'],",
+        "and FINAL that EXACT plan. A missing / fabricated / altered-plan token is rejected and the run is",
+        "DISCARDED — the secret is not in your REPL, so you must genuinely build+verify to finish.",
+        "EXACT TOOL CONTRACT: build_verify_render (ONE underscore); pass plan=P ONLY (no render_format);",
+        "read the token from v['verification_token']. trust_tier 'needs_review' is advisory (custom steps",
+        "expect it) and NEVER blocks the token — a sound+coherent model is always deliverable.",
+        "",
+        "--- THIS RUN (the only part that changes per request) ---",
+    ]
+    variable = [f"The user wants to design: '{user_prompt}'.",
+                established_block, reference_block, edit_block]
+    return chr(10).join(static + variable)
 
 
 CLARIFIER_ROLE = (
@@ -446,126 +490,9 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
             print(f"[edit] could not load '{edit_ref}' ({e}); proceeding as a fresh design.")
 
     # ---- The stateful task: draft -> validate -> build+verify -> reason -> repeat -> FINAL.
-    task_lines = [
-        "START HERE (read this once, then BUILD — do not spend many steps re-reading):",
-        "  1. Parse helpers (define ONCE; mcp_call returns a STRING/dict — parse it):",
-        "       import json",
-        "       async def call(s,t,**k): r = await mcp_call(s,t,**k); return json.loads(r) if isinstance(r,str) else r",
-        "       async def build_verify(P): return await call('geometry_kernel','build_verify_render', plan=P)",
-        "       async def validate(P):     return await call('host_tools','validate_plan', plan=P)",
-        "  2. Draft a plan P from the CERTIFIED PRIMITIVES below and call await build_verify(P) EARLY",
-        "     (within your first few steps). Iterate on the returned report — that is the whole loop.",
-        "  3. MULTI-PART OBJECTS (chair, gearbox, lamp, ...): use assembly_kind='assembly' and make each",
-        "     rigid piece its OWN part (operation 'new') connected by `attach` so parts TOUCH. This needs",
-        "     NO boolean fuse — the kernel snaps attached parts into contact. Do NOT `join`/fuse many",
-        "     pieces (fusing curved/swept geometry is fragile); reserve join/cut for a single monolith.",
-        "  4. Primitive schemas and the CadQuery KB are LAZY lookups — fetch a specific one only when a",
-        "     step needs it; do not dump them all up front.",
-        "",
-        f"The user wants to design: '{user_prompt}'.",
-        "",
-        established_block,
-        reference_block,
-        edit_block,
-        "",
-        "You will produce ONE GeometryPlan AND prove it is geometrically sound by building",
-        "and verifying it yourself, in this REPL, before you FINAL. You keep full state across",
-        "steps (variables persist) — never restart your reasoning; iterate on it.",
-        "",
-        "TOOL/CODE BOUNDARY (read this first):",
-        "  - You author the plan as a Python DICT. You do NOT run CAD here. CadQuery/OCP is NOT",
-        "    importable in this REPL — `import cadquery` will FAIL. The host kernel is the ONLY thing",
-        "    that executes geometry, via build_verify_render. A 'custom' step's code_sketch is TEXT you",
-        "    put inside the plan dict (a string); the host runs it, not you. Never `import cadquery`.",
-        "",
-        "TOOLS (call mcp_call with await; native tools without await):",
-        "  RESULT PARSING (critical): await mcp_call(...) returns a JSON STRING, not a ready dict.",
-        "  Define helpers ONCE and reuse them, so you can actually read verdict/token:",
-        "      import json",
-        "      async def call(s,t,**k):",
-        "          r = await mcp_call(s,t,**k)",
-        "          return json.loads(r) if isinstance(r, str) else r",
-        "      async def build_verify(P): return await call('geometry_kernel','build_verify_render', plan=P)",
-        "      async def validate(P):     return await call('host_tools','validate_plan', plan=P)",
-        "  NEVER do v=await mcp_call(...); v['verdict']  -> that crashes ('str' has no attribute 'get').",
-        "  - get_primitives_library()                                  [native]  exact primitive keys+params",
-        "  - await validate(P)   (== mcp_call('host_tools','validate_plan', plan=P), parsed)  schema gate",
-        "  - await mcp_call('host_tools','load_skill', topic='freeform')   how to author a 'custom' step from the CadQuery KB",
-        "  - cadquery_search / cadquery_doc / cadquery_example on 'host_tools'   the CadQuery KB (used by freeform)",
-        "  - v = await build_verify(P)   (== parsed mcp_call('geometry_kernel','build_verify_render', plan=P))",
-        "        -> the REAL kernel builds+verifies host-side. Returns the verdict + per-check report,",
-        "           or, on a build error, the failing step id and its error. This is your ground truth.",
-        "        EXACT CONTRACT: the tool is 'build_verify_render' (ONE underscore); pass plan=P ONLY",
-        "        (the kernel derives bbox + part count; there is NO render_format); on PASS read the",
-        "        token from v['verification_token'] (NOT v['token']). REMEMBER to PARSE (use build_verify).",
-        "",
-        "LOOP:",
-        "  1. Draft (or revise) plan P as a Python dict. Prefer primitives; 'custom' only when none fits.",
-        "  2. r = await validate(P). If not r['valid'], fix EXACTLY",
-        "     r['errors'] using r['valid_primitive_types'] and repeat. Never invent a primitive name.",
-        "  3. v = await build_verify(P)",
-        "     (the kernel derives the declared bbox + part count from P itself — you don't pass them).",
-        "     You do NOT compute the overall size: the kernel MEASURES it and returns v['measured_bbox'];",
-        "     set each PART's dimensions exactly, the overall extent is emergent and host-recorded.",
-        "  4. Read v. If it reports a build failure, the named step's geometry is wrong — reason about WHY",
-        "     (look up the op in the CadQuery KB if it is a custom step), fix that step, go to 1.",
-        "     If v['verdict']=='FAIL', read v['report']['checks'] and reason about the GEOMETRIC cause",
-        "     (open shell -> not watertight; parts not touching -> not coherent, the report names the",
-        "     isolated part; overlaps -> self-intersections). Fix the real cause, go to 1.",
-        "     If v['verdict']=='PASS', a token is ISSUED. v['fidelity'] is ADVISORY (it sets v['trust_tier']",
-        "     = 'certified' or 'needs_review') and NEVER blocks the token — a sound+coherent model is always",
-        "     deliverable. You MAY embed the token and FINAL now, OR (if v['trust_tier']=='needs_review' and",
-        "     you have budget) refine the form toward 'certified' without dropping requested features, then",
-        "     re-verify. To FINAL: take v['verification_token'], set P['verification_token']=that token (do",
-        "     NOT change anything else in P), and FINAL(P).",
-        "     Every v also carries v['next_action'] — read it; it gives you deterministic, escalating",
-        "     guidance (e.g. 'same check failed twice — change strategy', or 'PASS — embed token and FINAL').",
-        "",
-        "CRITICAL RULE — THE TOKEN CONTRACT (this is enforced by the host, not optional):",
-        "  The ONLY way to FINAL is: call build_verify_render, get verdict=='PASS', copy the returned",
-        "  'verification_token' verbatim into P['verification_token'], and FINAL that EXACT plan. The host",
-        "  re-checks the token against the plan; a MISSING, FABRICATED, or ALTERED-PLAN token is rejected",
-        "  and the entire run is DISCARDED. You cannot guess or invent the token — it is signed with a",
-        "  secret you do not have. So there is no shortcut: you MUST actually build+verify to finish.",
-        "",
-        "SUB-AGENTS: whether/how to spawn (llm_query/batch_llm_query) is your call; if you delegate",
-        "  geometry work you MUST grant the child mcp=['geometry_kernel','host_tools'] (children inherit",
-        "  none) so it can build/verify — see skills/core.md. Otherwise just build it yourself here.",
-        "",
-        "TERMINATION (you have NO fixed retry count — you self-govern; see skills/core.md):",
-        "  - SUCCESS: verdict PASS and faithful to the request -> FINAL(P).",
-        "  - BUDGET: your step banner shows remaining calls; before they run out, FINAL the best PASSing",
-        "    candidate you have. Never get force-stopped with nothing FINAL'd.",
-        "  - NO-PROGRESS: if the SAME check fails after TWO genuinely different strategies, stop repeating —",
-        "    pivot strategy, or FINAL the best sound candidate and record the residual issue in 'assumptions'.",
-        "  - IMPOSSIBLE: if two requirements cannot both hold, do not loop — FINAL the closest sound plan",
-        "    and state the contradiction in 'assumptions'.",
-        "",
-        "Placement: parts that touch MUST use 'attach' (relational mate), never guessed 'position'.",
-        "Repeated features = repeated steps with same parameters, different attach/position.",
-        "Build like a REAL manufactured part: ROUND/CONTOUR/HOLLOW — compose `fillet`/`chamfer`/`shell`",
-        "modifier verbs (they refine the running solid; place them AFTER the steps they refine) and the",
-        "contour builders (lofted_box / revolved_profile / swept_circle). Do NOT leave sharp blocky boxes;",
-        "use 'custom' only for a genuinely unique shape no primitive or verb can express.",
-        "trust_tier 'needs_review' is EXPECTED for plans with custom steps — it is not a failure.",
-        "",
-        "ONE COHERENT OBJECT: build_verify_render also checks coherence + fidelity.",
-        "  - A real multi-part object (chair, gearbox, bracket+bolt) is an `assembly`: set assembly_kind",
-        "    ='assembly', give each part a `part` name, and `attach` every part so they all TOUCH and form",
-        "    ONE connected object. Do NOT fuse everything into a single blob, and do NOT leave parts",
-        "    floating. A monolithic part (a single machined body) is `single_solid` (one fused component).",
-        "  - CONNECTIVITY: every part that belongs to the object MUST reach the rest via an `attach` chain",
-        "    (caster->leg, leg->hub, hub->column, column->seat, ...). NEVER hand-compute absolute",
-        "    coordinates for a part that must connect — that is how parts end up floating. `attach.offset`",
-        "    only slides ACROSS the mating face (in-plane); use `gap` for spacing along the normal.",
-        "  - If a part is reported isolated, READ v['next_action']'s 'VISUAL INSPECTION' line (a vision",
-        "    description of your rendered model) — it tells you what is floating/disconnected and where —",
-        "    then `attach` the named part to the named nearest part of the main body.",
-        "  - After geometry passes, the result is RENDERED and a vision critic checks it LOOKS like the",
-        "    request. If v['fidelity'] is rejected, you dropped/blobbed a requested feature — add it back",
-        "    and re-verify. You cannot get the token by simplifying the object away from the request.",
-    ]
-    payload = {"role_instructions": "", "task_instructions": chr(10).join(task_lines)}
+    payload = {"role_instructions": "",
+               "task_instructions": generate_task_instructions(
+                   user_prompt, established_block, reference_block, edit_block)}
 
     # ==========================================
     # Schema (structural for fast-rlm; full Pydantic post-FINAL) — UNCHANGED contract.
@@ -648,6 +575,22 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
     # Task 1: per-run best-candidate checkpoint file. The geometry kernel server writes the best
     # sound+coherent candidate here; the orchestrator promotes it at run end (even on no-FINAL).
     checkpoint_path = tempfile.mktemp(suffix=".forgecad_ckpt.json")
+    import datetime as _dt
+    _rl = os.environ.get("FORGECAD_RUN_LABEL") or f"run-{_dt.datetime.now():%Y%m%d-%H%M%S}"
+    _safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in str(_rl))[:80]
+    _rdir = Path(__file__).parent / "renders" / _safe
+    _rdir.mkdir(parents=True, exist_ok=True)
+    os.environ["FORGECAD_RENDER_DIR"] = str(_rdir)
+    # Mirror the per-run foldering for EXPORTS (STL/STEP/handoff/cq.py): exports/<run_label>/, set
+    # via env so BOTH the success path and _best_effort_salvage write there. Flat fallback when the
+    # env is unset keeps direct unit-test calls writing to exports/ exactly as before.
+    _edir = Path(__file__).parent / "exports" / _safe
+    _edir.mkdir(parents=True, exist_ok=True)
+    os.environ["FORGECAD_EXPORT_DIR"] = str(_edir)
+    try:
+        [_p.unlink() for _p in (Path(__file__).parent / "renders").glob("solid-*.png")]
+    except Exception:
+        pass
     if os.path.exists(checkpoint_path):
         try:
             os.unlink(checkpoint_path)
@@ -662,6 +605,9 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
     if os.environ.get("RLM_MODEL_BASE_URL"):
         geom_env["RLM_MODEL_BASE_URL"] = os.environ["RLM_MODEL_BASE_URL"]
     geom_env["FORGECAD_VISION_MODEL"] = config.get("primary_agent") or "gemini-2.5-pro"
+    geom_env["RENDER_DIR"] = os.environ.get("FORGECAD_RENDER_DIR") or str(Path(__file__).parent / "renders")
+    if False:
+        pass  # _placeholder_render_dir
     if reference_image_path and os.path.exists(reference_image_path):
         geom_env["FORGECAD_REFERENCE_IMAGE"] = str(reference_image_path)
     # P2: in the NO-IMAGE case, pass the reasoned form brief so the (otherwise weak "recognizable?")
@@ -800,7 +746,7 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
     # Render + export (only after PASS)
     # ==========================================
     base = f"output_{plan_dict.get('title', 'untitled').replace(' ', '_')[:60]}"
-    render_dir = Path(__file__).parent / "renders"; render_dir.mkdir(exist_ok=True)
+    render_dir = Path(os.environ.get("FORGECAD_RENDER_DIR") or (Path(__file__).parent / "renders")); render_dir.mkdir(exist_ok=True)
     rendered = None
     try:
         rendered = render_mod.render_solid(solid, str(render_dir / f"{base}.png"))
@@ -808,7 +754,7 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
     except Exception as e:
         print(f"Render warning (non-fatal): {e}")
 
-    export_dir = Path(__file__).parent / "exports"; export_dir.mkdir(exist_ok=True)
+    export_dir = Path(os.environ.get("FORGECAD_EXPORT_DIR") or (Path(__file__).parent / "exports")); export_dir.mkdir(parents=True, exist_ok=True)
     import cadquery as cq
     try:
         cq.exporters.export(solid, str(export_dir / f"{base}.stl"))
@@ -865,7 +811,12 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
         "verdict": verify_report["verdict"],
         "trust_tier": trust_tier,
         "render": rendered,
-        "exports": [str(export_dir / f"{base}.stl"), str(export_dir / f"{base}.step")],
+        "exports": [
+            str(export_dir / f"{base}.stl"), 
+            str(export_dir / f"{base}.step"),
+            str(export_dir / f"{base}.handoff.json"),
+            str(export_dir / f"{base}.cq.py")
+        ],
         "log_file": log_file,
     }
 
@@ -899,8 +850,8 @@ def _best_effort_salvage(plan_dict, trust_tier=None):
         if vrep.get("verdict") != "PASS":
             return None  # only salvage sound + coherent geometry — never a broken artifact
         base = "besteffort_" + str(plan_dict.get("title", "untitled")).replace(" ", "_")[:50]
-        export_dir = Path(__file__).parent / "exports"; export_dir.mkdir(exist_ok=True)
-        render_dir = Path(__file__).parent / "renders"; render_dir.mkdir(exist_ok=True)
+        export_dir = Path(os.environ.get("FORGECAD_EXPORT_DIR") or (Path(__file__).parent / "exports")); export_dir.mkdir(parents=True, exist_ok=True)
+        render_dir = Path(os.environ.get("FORGECAD_RENDER_DIR") or (Path(__file__).parent / "renders")); render_dir.mkdir(parents=True, exist_ok=True)
         outs = []
         try:
             import cadquery as cq
@@ -1017,10 +968,9 @@ def _structural_schema():
                 "primitive_type": {"type": "string",
                     "description": "An EXACT key from get_primitives_library(), or 'custom'."},
                 "parameters": {"type": "object",
-                    "description": ("Primitive: key-value dims matching that primitive's schema exactly. "
-                        "Custom (primitive_type='custom'): EXACTLY shape_description (str), "
-                        "cadquery_operations (list[str], real KB ids), code_sketch (str: valid CadQuery "
-                        "Python binding `result`), declared_dimensions (dict[str,float]).")},
+                    "description": ("Primitive: that primitive's exact dim keys. custom: "
+                        "{shape_description, cadquery_operations[KB ids], code_sketch (binds `result`), "
+                        "declared_dimensions{}}.")},
                 "operation": {"type": "string", "enum": ["join", "cut", "intersect", "new"]},
                 "position": {"type": "array", "items": {"type": "number"},
                     "description": "Absolute [x,y,z] mm — ONLY for un-connected bodies. Connected parts MUST use 'attach'."},
@@ -1045,10 +995,9 @@ def _structural_schema():
                 "required": ["sequence_id", "name", "primitive_type", "parameters", "operation", "rationale"]}},
             "contains_freeform": {"type": "boolean"},
             "verification_token": {"type": "string",
-                "description": ("MANDATORY. The exact token returned by build_verify_render when it "
-                    "returns verdict=='PASS' for THIS plan. Obtain it by calling build_verify_render "
-                    "and copy it in verbatim — do NOT fabricate or alter it. A FINAL without a valid "
-                    "token is rejected by the host gate and the run is discarded.")},
+                "description": ("MANDATORY. The exact token build_verify_render returns on "
+                    "verdict=='PASS' for THIS plan, copied verbatim. Absent/fabricated/altered -> "
+                    "the host gate discards the run.")},
         },
         "required": ["title", "overall_dimensions", "engineering_requirements",
                      "assumptions", "clarifications", "primitives_sequence", "verification_token"],

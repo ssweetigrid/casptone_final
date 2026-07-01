@@ -263,16 +263,26 @@ def ingest_log_file(conn, jsonl_path, sessions_dir="sessions", exports_dir="expo
     handoff_json = None
     if title:
         safe = _safe_label(title)
+        
+        def _find_best_match(name_pattern):
+            cands = list(Path(exports_dir).rglob(name_pattern))
+            if not cands:
+                return None
+            if end_ep is None:
+                return sorted(cands, key=lambda p: p.stat().st_mtime, reverse=True)[0]
+            return min(cands, key=lambda p: abs(p.stat().st_mtime - end_ep))
+
         for stem in (f"output_{safe}", f"besteffort_{safe}"):
             for ext in (".stl", ".step"):
-                fp = Path(exports_dir) / f"{stem}{ext}"
-                if fp.exists():
-                    export_paths.append(str(fp))
+                best_fp = _find_best_match(f"{stem}{ext}")
+                if best_fp:
+                    export_paths.append(str(best_fp))
+            
             # the exact ForgeCAD handoff JSON written at run time (if present)
-            hf = Path(exports_dir) / f"{stem}.handoff.json"
-            if handoff_json is None and hf.exists():
+            best_hf = _find_best_match(f"{stem}.handoff.json")
+            if handoff_json is None and best_hf:
                 try:
-                    handoff_json = hf.read_text(encoding="utf-8")
+                    handoff_json = best_hf.read_text(encoding="utf-8")
                 except Exception:
                     handoff_json = None
 

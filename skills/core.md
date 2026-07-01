@@ -155,14 +155,10 @@ Decide for yourself, in this priority order:
     different axes (`top|bottom` is empty and rejected). Use an edge/corner anchor to seat a
     part flush into an edge or corner instead of centred on a face.
   - **offset:** `attach.offset = [dx,dy,dz]` slides the part ACROSS the mating face (in-plane)
-    AFTER the mate — to place a feature off-centre (e.g. a boss near one corner of a plate). It
-    CANNOT lift the part off the mate: any component along the mate normal is ignored, so the
-    faces stay in contact. For deliberate spacing along the normal, use `gap` (not offset).
-    The offset is expressed in the part's OWN (rotated) frame, so it ROTATES WITH the step's
-    `rotation`. This is how you build a RADIAL array of separate connected parts (a 5-star chair
-    base, spokes, fan blades): emit one explicit step per arm, each with `rotation:[0,0,k*360/N]`
-    and the SAME `offset:[R,0,0]` — the kernel rotates the offset so each arm radiates out by R and
-    touches the hub. (Casters/feet on the arms get the SAME rotation as their arm so they follow.)
+    AFTER the mate (off-centre placement). It CANNOT lift the part off the mate (the normal
+    component is ignored); for spacing along the normal use `gap`. The offset is in the part's OWN
+    (rotated) frame, so it rotates with the step's `rotation` — the basis for a radial array of
+    separate parts (`load_skill("patterns")`).
   - **HOST-ENFORCED FLUSH CONTACT (you can rely on this):** `attach` is a hard guarantee — anchors
     are resolved from each part's bounding box, so `at:'top'/my_anchor:'bottom'` mates two parts
     FLUSH for ANY shape or rotation, and if your offset/anchor still leaves a small gap the kernel
@@ -188,19 +184,12 @@ Decide for yourself, in this priority order:
   `VISUAL INSPECTION` line — a description of your rendered model saying what is floating or
   disconnected and where. This is your only way to SEE the geometry; read it and act on it.
 
-## Repeated features — use a `pattern`, do not hand-compute coordinates
-When a feature repeats (bolt-hole circle, cooling fins, a row of ribs), add a `pattern` to that
-ONE step instead of emitting many steps with hand-computed positions — the kernel does the trig:
-- `pattern: {kind:"linear", count:N, step:[dx,dy,dz]}` — N copies, each offset by `step`.
-- `pattern: {kind:"radial", count:N, axis:"z", center:[x,y,z], sweep_deg:360}` — N copies spread
-  around the axis; place the base feature off-axis (via `position`) and the kernel orbits it.
-A patterned feature must FUSE or CUT into a body — its `operation` is `join`/`cut`/`intersect`
-(not `new`). For genuinely SEPARATE repeated bodies that must CONNECT to other parts (e.g. five
-casters on five legs), do NOT use a `pattern` — the schema REJECTS `pattern`+`operation:"new"`,
-and a patterned body cannot be reliably mated per-instance to another patterned body. Instead emit
-one EXPLICIT step per copy, each `attach`-ed to its specific target (caster_1 -> leg_1,
-caster_2 -> leg_2, ...). This is the proven, deterministic way to build repeated connected
-sub-assemblies.
+## Repeated features — use a `pattern` (full recipe: `load_skill("patterns")`)
+Never hand-compute coordinates for repeats. A feature FUSED/CUT into one body uses a `pattern` on
+that ONE step (`kind:"linear"` or `kind:"radial"`, `count:N`); its `operation` is `join`/`cut`/
+`intersect` (the schema REJECTS `pattern`+`operation:"new"`). Separate repeated parts that mate to
+other parts (5 casters on 5 legs, a radial leg base) instead use one EXPLICIT step per copy, each
+`attach`-ed to its target. `load_skill("patterns")` has the radial-array recipe + both cases.
 
 ## single_solid vs assembly — for ANY multi-part object, default to ASSEMBLY-BY-CONTACT
 - **assembly (DEFAULT for multi-part objects: chair, gearbox, bracket+bolt, lamp, ...):** set
@@ -216,15 +205,12 @@ sub-assemblies.
   robustly (it heals + retries with fuzzy tolerance); if a fuse still genuinely cannot be made, you
   get a clear design-level error telling you to split it into attached parts instead.
 
-## Sub-agents (`llm_query` / `batch_llm_query`) — your call, one requirement
-Whether to spawn sub-agents (and how) is YOUR call — there is no required procedure. The only thing
-the host needs you to know: a sub-agent you spawn with `llm_query`/`batch_llm_query` inherits NO MCP
-servers, so if you delegate any GEOMETRY work you MUST grant it the kernel, e.g.
-`llm_query(task, mcp=["geometry_kernel","host_tools"])`, or the child cannot build or verify and will
-just guess. A child that builds against the kernel can return its plan + `verification_token`, and
-that token is valid for your FINAL (same kernel process). The native `select_best_candidate(results)`
-helper is available if you want to pick among several returned candidates. Build it yourself in this
-REPL when that is simpler — none of this is required.
+## Sub-agents (`llm_query` / `batch_llm_query`) — your call
+Spawning is optional and YOUR decision. One hard requirement: a child inherits NO MCP servers, so to
+delegate geometry you MUST grant it `mcp=["geometry_kernel","host_tools"]` or it cannot build/verify.
+A child can return its plan + `verification_token` (valid for your FINAL — same kernel process); pick
+among candidates with the native `select_best_candidate(results)`. For large multi-part decomposition,
+`load_skill("assembly")` has the full spawn + `merge_subplans` recipe.
 
 ## Hard rules
 1. Every `primitive_type` is `"custom"` or an EXACT `get_primitives_library()` key. Never invent.

@@ -14,8 +14,14 @@ Use standalone (no MCP) for testing:  from cadquery_kb_tools import KB
 """
 
 import json
+import math
 import os
 import re
+import sys
+
+# kb_enrich lives next to this file; ensure it is importable however this module was loaded.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kb_enrich  # noqa: E402  — the GENERAL enrichment bridge (Task 2)
 
 _KB_PATH = os.environ.get(
     "CADQUERY_KB",
@@ -26,8 +32,19 @@ def _tokens(s: str):
     return [t for t in re.findall(r"[a-z0-9]+", (s or "").lower()) if len(t) > 1]
 
 
+# The CadQuery edge/face selector grammar — returned by the one-call lookup so authoring a custom
+# step needs no extra round-trip. General reference (not object-specific).
+_SELECTOR_GRAMMAR = (
+    'edge/face selectors: ">Z" top | "<Z" bottom | ">X"/"<X"/">Y"/"<Y" sides | "|Z" vertical edges '
+    '| "#Z" edges parallel to Z | combine with " and " e.g. ">Z and <Y". '
+    'Example: result.edges("|Z").fillet(5)  /  result.faces(">Z").shell(-2)')
+
+
 class KB:
-    """Loaded knowledge base + deterministic search. Pure Python."""
+    """Loaded knowledge base + GENERAL deterministic retrieval (BM25 over enriched fields +
+    geometry-concept query expansion + structural op<->example links + a NEVER-empty fallback).
+    Pure Python, no embeddings/network. The enrichment is computed at LOAD time from the KB itself
+    (via kb_enrich), so it can never drift from the KB and auto-covers any newly-added op."""
 
     def __init__(self, path: str = _KB_PATH):
         data = json.load(open(path, encoding="utf-8"))
@@ -38,6 +55,17 @@ class KB:
         self._by_name = {}
         for e in self.api:
             self._by_name.setdefault(e["name"].lower(), e)
+        # GENERAL enrichment (Task 2): normalized keywords + concept tags + op<->example links.
+        try:
+            self._index = kb_enrich.build_index(self.api, self.examples)
+        except Exception:
+            self._index = {"entries": {}, "example_tokens": {}}
+        self._build_bm25()
+        # Representative ops (data-driven, general): the workhorse ops are the ones the example
+        # gallery exercises most. Used by the never-empty fallback — NOT object-specific.
+        self._rep_ops = [oid for oid, _ in sorted(
+            ((oid, len(v.get("examples", []))) for oid, v in self._index.get("entries", {}).items()),
+            key=lambda kv: -kv[1])][:8]
 
     # ---- compact projections (what search returns) ----
     @staticmethod
@@ -45,48 +73,121 @@ class KB:
         return {"id": e["id"], "kind": e["kind"], "signature": e["signature"],
                 "summary": e["summary"][:160], "category": e["category"]}
 
-    def _score_api(self, qtok, e):
-        name = e["name"].lower()
-        kw = set(e.get("keywords", []))
-        s = 0
-        for t in qtok:
-            if t == name:
-                s += 10
-            elif t in name:
-                s += 5
-            if t in kw:
-                s += 3
-            if t in e["summary"].lower():
-                s += 1
-            if t in e["category"].lower():
-                s += 1
-        return s
+    # ---- BM25 over a weighted token document per op (name boosted) ----
+    def _doc_tokens(self, e):
+        toks = []
+        name_toks = kb_enrich.tokenize(e.get("name", ""))
+        toks += name_toks * 3                                   # name matches weigh most
+        for w in re.findall(r"[A-Z]?[a-z0-9]+", e.get("name", "")):  # split CamelCase (cboreHole)
+            toks.append(kb_enrich.stem(w.lower()))
+        toks += kb_enrich.tokenize(e.get("category", ""))
+        toks += kb_enrich.tokenize(e.get("summary", ""))
+        toks += self._index.get("entries", {}).get(e["id"], {}).get("keywords", [])
+        return toks
+
+    def _build_bm25(self):
+        from collections import Counter
+        self._docs = {}
+        self._df = {}
+        total_len = 0
+        for e in self.api:
+            toks = self._doc_tokens(e)
+            self._docs[e["id"]] = toks
+            total_len += len(toks)
+            for t in set(toks):
+                self._df[t] = self._df.get(t, 0) + 1
+        self._N = len(self.api) or 1
+        self._avgdl = (total_len / self._N) or 1.0
+        self._tf = {oid: Counter(toks) for oid, toks in self._docs.items()}
+
+    def _bm25(self, qtokens, oid, k1=1.5, b=0.75):
+        tf = self._tf.get(oid, {})
+        dl = len(self._docs.get(oid, [])) or 1
+        score = 0.0
+        for t in qtokens:
+            f = tf.get(t, 0)
+            if not f:
+                continue
+            df = self._df.get(t, 0) or 1
+            idf = math.log(1 + (self._N - df + 0.5) / (df + 0.5))
+            score += idf * (f * (k1 + 1)) / (f + k1 * (1 - b + b * dl / self._avgdl))
+        return score
+
+    def _scored_api(self, qtokens):
+        return sorted(((self._bm25(qtokens, e["id"]), e) for e in self.api), key=lambda x: -x[0])
+
+    def _examples_for(self, qtokens, top_api_ids):
+        """Examples ranked by lexical match PLUS a structural boost for examples that USE one of the
+        top-matched ops (this is what stops 'revolve'/'sweep' example lookups coming back empty)."""
+        linked = set()
+        for oid in top_api_ids or []:
+            for exid in self._index.get("entries", {}).get(oid, {}).get("examples", []):
+                linked.add(exid)
+        ex_tokens = self._index.get("example_tokens", {})
+        scored = []
+        for x in self.examples:
+            toks = set(ex_tokens.get(x["id"], []))
+            lex = sum(1 for t in qtokens if t in toks)
+            boost = 2 if x["id"] in linked else 0
+            scored.append((lex + boost, x))
+        scored.sort(key=lambda z: -z[0])
+        return [{"id": x["id"], "title": x["title"], "api_used": x.get("api_used", [])}
+                for sc, x in scored if sc > 0][: max(3, 4)]
 
     def search(self, query: str, k: int = 8, kind: str = "all"):
-        """Find API ops and/or examples relevant to `query`. kind: api|examples|all."""
-        qtok = _tokens(query)
+        """Find API ops and/or examples relevant to `query`. kind: api|examples|all.
+        GUARANTEE: never returns an empty dead-end — a miss falls back to the workhorse ops + the
+        category landscape + a hint to search by geometric operation."""
+        qtokens = kb_enrich.expand_tokens(kb_enrich.tokenize(query))
+        scored = self._scored_api(qtokens)
+        top_hits = [e for sc, e in scored if sc > 0][:k]
+        top_ids = [e["id"] for e in top_hits]
         out = {}
         if kind in ("api", "all"):
-            scored = sorted(((self._score_api(qtok, e), e) for e in self.api),
-                            key=lambda x: -x[0])
-            out["api"] = [self._hit(e) for sc, e in scored[:k] if sc > 0]
+            out["api"] = [self._hit(e) for e in top_hits]
         if kind in ("examples", "all"):
-            ex_scored = []
-            for x in self.examples:
-                blob = (x["title"] + " " + x["description"] + " " + " ".join(x["api_used"])).lower()
-                sc = sum(blob.count(t) for t in qtok)
-                ex_scored.append((sc, x))
-            ex_scored.sort(key=lambda z: -z[0])
-            out["examples"] = [{"id": x["id"], "title": x["title"],
-                                "api_used": x["api_used"]} for sc, x in ex_scored[:max(3, k // 2)] if sc > 0]
+            out["examples"] = self._examples_for(qtokens, top_ids)
+        # NEVER-empty contract: if nothing matched, return navigable guidance instead of {}/[].
+        if not out.get("api") and not out.get("examples"):
+            return self._fallback(query)
         return out
 
+    def _fallback(self, query: str):
+        """A miss is the worst outcome (it makes the agent flail). Return the workhorse operations +
+        any geometry concepts detected in the query + the category landscape + a teaching hint. This
+        is GENERAL (derived from the KB), never object-specific."""
+        concepts = kb_enrich.concept_tags(query)
+        concept_ids = []
+        if concepts:
+            cset = set(concepts)
+            for e in self.api:
+                if cset & set(self._index.get("entries", {}).get(e["id"], {}).get("concepts", [])):
+                    concept_ids.append(e["id"])
+                    if len(concept_ids) >= 8:
+                        break
+        ids = concept_ids or self._rep_ops
+        return {
+            "api": [self._hit(self._by_id[i]) for i in ids if i in self._by_id],
+            "examples": [],
+            "categories": self.browse(),
+            "hint": ("No direct match. This KB is indexed by GEOMETRIC OPERATION, not object name — "
+                     "decompose your object into operations and search those (e.g. 'revolve', "
+                     "'loft', 'sweep', 'shell', 'fillet', 'hole'). The 'api' list above are the "
+                     "closest/most-used operations; 'categories' shows everything available."),
+        }
+
     def doc(self, id_or_name: str):
-        """Full detail for ONE API operation (signature, params, full docstring)."""
+        """Full detail for ONE API operation (signature, params, full docstring) + the worked
+        examples that USE it (structural link), so one lookup gives signature AND usage. The
+        search-internal `keywords` field is omitted (it is never useful to the agent)."""
         e = self._by_id.get(id_or_name) or self._by_name.get(id_or_name.lower())
         if not e:
             raise ValueError(f"no API entry for {id_or_name!r} (try cadquery_search first)")
-        return e
+        out = {k: v for k, v in e.items() if k != "keywords"}
+        linked = self._index.get("entries", {}).get(e["id"], {}).get("examples", [])
+        if linked:
+            out["examples"] = linked
+        return out
 
     def example(self, id_or_query: str):
         """Full worked example (title, description, runnable code, api_used)."""
@@ -101,6 +202,38 @@ class KB:
     def browse(self):
         """Category -> count, so the agent can see what exists before searching."""
         return {c: len(ids) for c, ids in self.categories.items()}
+
+    def lookup(self, query: str, k: int = 5):
+        """ONE-CALL freeform helper: everything needed to author a `custom` step for a geometric
+        operation/feature, in a single round-trip — the top matching ops (EXACT signature + params),
+        the worked examples that USE them (runnable code), and the selector grammar. Never empty.
+        Collapses the old browse->search->doc->example dance (which caused the multi-step flailing)."""
+        qtokens = kb_enrich.expand_tokens(kb_enrich.tokenize(query))
+        scored = self._scored_api(qtokens)
+        top = [e for sc, e in scored if sc > 0][:k]
+        if not top:  # never empty: fall back to the workhorse ops
+            top = [self._by_id[i] for i in self._rep_ops if i in self._by_id][:k]
+        ops, ex_ids = [], []
+        for e in top:
+            linked = self._index.get("entries", {}).get(e["id"], {}).get("examples", [])
+            ops.append({"id": e["id"], "signature": e["signature"],
+                        "summary": (e.get("summary") or "")[:200],
+                        "params": e.get("params", []), "examples": linked})
+            for x in linked:
+                if x not in ex_ids:
+                    ex_ids.append(x)
+        for h in self._examples_for(qtokens, [e["id"] for e in top]):  # add lexical example matches
+            if h["id"] not in ex_ids:
+                ex_ids.append(h["id"])
+        examples = []
+        for xid in ex_ids[:3]:
+            x = next((xx for xx in self.examples if xx["id"] == xid), None)
+            if x:
+                examples.append({"id": x["id"], "title": x["title"],
+                                 "code": x.get("code", ""), "api_used": x.get("api_used", [])})
+        return {"query": query, "ops": ops, "examples": examples, "selectors": _SELECTOR_GRAMMAR,
+                "note": ("Use these EXACT signatures (never invent arguments); adapt the example "
+                         "code into your custom step's code_sketch binding `result`.")}
 
 
 # --- Always-present "verified CadQuery idioms" skill (Task 4) ----------------
@@ -212,8 +345,18 @@ def build_idioms_skill(kb_path: str = _KB_PATH) -> str:
 
 
 def register(mcp, kb_path: str = _KB_PATH):
-    """Attach the four KB tools to a FastMCP server (call from host_mcp.py)."""
+    """Attach the KB tools to a FastMCP server (call from host_mcp.py)."""
     kb = KB(kb_path)
+
+    @mcp.tool()
+    def cadquery_lookup(query: str, k: int = 5) -> dict:
+        """ONE-CALL freeform helper (PREFER THIS). For a geometric operation/feature you need
+        (e.g. "revolve a profile", "round edges", "hollow shell", "sweep along a path"), returns in
+        a single call: the top matching CadQuery ops with EXACT signatures + params, worked examples
+        that USE them (runnable code), and the edge/face selector grammar — everything to author a
+        'custom' step. NEVER returns empty. Use this instead of separate browse/search/doc/example
+        calls; reach for the granular tools only to drill into one more id."""
+        return kb.lookup(query, k=k)
 
     @mcp.tool()
     def cadquery_browse() -> dict:

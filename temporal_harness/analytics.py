@@ -10,7 +10,9 @@ set + budget are available.
 """
 
 import json
+import re
 from collections import Counter, defaultdict
+from pathlib import Path
 
 from . import trace_store
 
@@ -138,6 +140,120 @@ def latency(conn) -> dict:
     }
 
 
+# --- Challenge-1/2 yardsticks: token/step EFFORT + KB retrieval HEALTH -------------
+# These power the before/after proof that the upgrade improves (never degrades) the platform.
+# Everything here is GENERAL — it counts ANY KB search and ANY run, never a specific query/object.
+
+_KB_SEARCH_TOOLS = ("cadquery_search", "cadquery_lookup", "cadquery_browse", "meshlib_search")
+_EMPTY_API_RE = re.compile(r'"api"\s*:\s*\[\s*\]')
+_EMPTY_EX_RE = re.compile(r'"examples"\s*:\s*\[\s*\]')
+
+
+def _is_kb_search_step(tools) -> bool:
+    return any(str(t).split(".")[-1] in _KB_SEARCH_TOOLS for t in (tools or []))
+
+
+def _is_empty_kb_output(output: str) -> bool:
+    """A KB search that came back with NOTHING actionable — the zero-result dead-end that makes the
+    agent flail (the failure proven in the logs: cadquery_search('spoon') -> {"api":[],"examples":[]})."""
+    if not output:
+        return False
+    o = output.strip()
+    if _EMPTY_API_RE.search(o) and _EMPTY_EX_RE.search(o):
+        return True
+    if o in ("[]", "{}"):  # a bare empty list/dict printed alone (meshlib_search / examples-only)
+        return True
+    return False
+
+
+def kb_health(conn) -> dict:
+    """How well KB retrieval serves the agent: total KB searches the agent issued and how often they
+    returned EMPTY. A high zero-result rate is exactly the flailing/token-waste we are fixing.
+    Mined from the per-step trace (tools + output). Returns rate in [0,1] (lower is better)."""
+    try:
+        rows = conn.execute("SELECT tools, output FROM steps").fetchall()
+    except Exception:
+        return {"kb_searches": 0, "kb_empty": 0, "kb_zero_result_rate": 0.0}
+    searches = empty = 0
+    for r in rows:
+        try:
+            tools = json.loads(r["tools"]) if r["tools"] else []
+        except Exception:
+            tools = []
+        if _is_kb_search_step(tools):
+            searches += 1
+            if _is_empty_kb_output(r["output"] or ""):
+                empty += 1
+    return {"kb_searches": searches, "kb_empty": empty,
+            "kb_zero_result_rate": round(empty / searches, 3) if searches else 0.0}
+
+
+def step_metrics(conn) -> dict:
+    """Per-run EFFORT + token efficiency from the per-step trace: LLM steps/run, prompt-tokens/step,
+    tokens/run. This is the token-consumption yardstick for challenge 1 (lower is better)."""
+    try:
+        rows = conn.execute("SELECT run_id, prompt_tokens, completion_tokens FROM steps").fetchall()
+    except Exception:
+        rows = []
+    per_run_steps = defaultdict(int)
+    per_run_tokens = defaultdict(int)
+    ptoks = []
+    for r in rows:
+        per_run_steps[r["run_id"]] += 1
+        pt, ct = (r["prompt_tokens"] or 0), (r["completion_tokens"] or 0)
+        per_run_tokens[r["run_id"]] += pt + ct
+        if pt:
+            ptoks.append(pt)
+    nruns = len(per_run_steps)
+    total_steps = sum(per_run_steps.values())
+    return {
+        "runs_with_steptrace": nruns,
+        "total_steps": total_steps,
+        "avg_steps_per_run": round(total_steps / nruns, 1) if nruns else 0.0,
+        "avg_prompt_tokens_per_step": round(sum(ptoks) / len(ptoks), 1) if ptoks else 0.0,
+        "avg_tokens_per_run": round(sum(per_run_tokens.values()) / nruns, 1) if nruns else 0.0,
+    }
+
+
+def snapshot(conn) -> dict:
+    """A single measurable snapshot (outcome + effort + KB health) for before/after comparison.
+    Save to JSON BEFORE a change (`--snapshot`), then `--compare` it after re-ingesting new runs."""
+    s = summary(conn)
+    snap = {"accepted_rate": s["accepted_rate"], "accepted": s["accepted"],
+            "besteffort": s["besteffort"], "failed": s["failed"],
+            "avg_build_iterations": s["avg_build_iterations"], "total_tokens": s["total_tokens"]}
+    snap.update(step_metrics(conn))
+    snap.update(kb_health(conn))
+    return snap
+
+
+# Metrics where a DECREASE is an improvement (cost/effort/empties); everything else higher-is-better.
+_LOWER_BETTER = {"avg_steps_per_run", "avg_prompt_tokens_per_step", "avg_tokens_per_run",
+                 "avg_build_iterations", "kb_zero_result_rate", "kb_empty", "besteffort", "failed",
+                 "total_tokens"}
+
+
+def compare(before: dict, after: dict) -> str:
+    """Render a before/after delta for every snapshot metric, marking IMPROVED/REGRESSED using a
+    per-metric direction (lower-is-better for cost/effort/empties; higher for accepted-rate)."""
+    keys = list(dict.fromkeys(list(before or {}) + list(after or {})))
+    lines = ["=" * 64, "ForgeCAD — before/after delta", "=" * 64]
+    for k in keys:
+        b, a = (before or {}).get(k), (after or {}).get(k)
+        if not isinstance(b, (int, float)) or not isinstance(a, (int, float)):
+            lines.append(f"  {k:<28} {b} -> {a}")
+            continue
+        d = a - b
+        if d == 0:
+            mark = "same"
+        else:
+            better = (d < 0) if k in _LOWER_BETTER else (d > 0)
+            mark = "IMPROVED" if better else "REGRESSED"
+        lines.append(f"  {k:<28} {b} -> {a}  (delta {d:+.3f}) {mark}")
+    lines.append("=" * 64)
+    return "\n".join(lines)
+
+
 def render_report(conn) -> str:
     s = summary(conn)
     lines = ["=" * 64, "ForgeCAD harness — trace analytics", "=" * 64,
@@ -178,10 +294,38 @@ def render_report(conn) -> str:
         lines.append(f"Step latency: traced_steps={lat.get('steps', 0)}  "
                      f"avg_llm={lat.get('avg_llm_ms', 0)}ms  avg_exec={lat.get('avg_exec_ms', 0)}ms  "
                      f"avg_tool_calls/run={lat.get('avg_tool_calls_per_run', 0)}")
+    sm = step_metrics(conn)
+    if sm.get("runs_with_steptrace"):
+        lines.append("")
+        lines.append("Token/effort efficiency (challenge 1 — lower is better):")
+        lines.append(f"  avg_steps_per_run={sm['avg_steps_per_run']}  "
+                     f"avg_prompt_tokens_per_step={sm['avg_prompt_tokens_per_step']}  "
+                     f"avg_tokens_per_run={sm['avg_tokens_per_run']}")
+    kh = kb_health(conn)
+    lines.append("")
+    lines.append("KB retrieval health (challenge 2 — zero-result rate, lower is better):")
+    lines.append(f"  kb_searches={kh['kb_searches']}  kb_empty={kh['kb_empty']}  "
+                 f"kb_zero_result_rate={kh['kb_zero_result_rate']}")
     lines.append("=" * 64)
     return "\n".join(lines)
 
 
 if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="ForgeCAD trace analytics + before/after proof")
+    ap.add_argument("--snapshot", metavar="PATH",
+                    help="write a metrics snapshot JSON (run BEFORE a change to capture a baseline)")
+    ap.add_argument("--compare", metavar="PATH",
+                    help="compare current metrics against a saved baseline snapshot JSON")
+    args = ap.parse_args()
     conn = trace_store.connect()
-    print(render_report(conn))
+    if args.snapshot:
+        snap = snapshot(conn)
+        Path(args.snapshot).write_text(json.dumps(snap, indent=2), encoding="utf-8")
+        print(f"[snapshot] wrote baseline to {args.snapshot}:")
+        print(json.dumps(snap, indent=2))
+    elif args.compare:
+        before = json.loads(Path(args.compare).read_text(encoding="utf-8"))
+        print(compare(before, snapshot(conn)))
+    else:
+        print(render_report(conn))

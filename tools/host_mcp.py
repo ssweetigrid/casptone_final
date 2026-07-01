@@ -47,6 +47,7 @@ class ToolResult(BaseModel):
 _SKILLS = {
     "freeform": ROOT / "skills" / "freeform.md",
     "assembly": ROOT / "skills" / "assembly.md",
+    "patterns": ROOT / "skills" / "patterns.md",
     "verify": ROOT / "meshlib_kb_pack" / "skills" / "meshlib_verify.md",
 }
 
@@ -89,7 +90,9 @@ def ask_user(question: str) -> str:
 @mcp.tool()
 def load_skill(topic: str) -> str:
     """Load a detailed skill on demand (keeps the base prompt small). Topics:
-    'freeform' (plan a shape with the CadQuery KB when no primitive fits),
+    'freeform' (author a `custom` step from the CadQuery KB when no primitive fits),
+    'patterns' (repeated features: linear/radial patterns + radial arrays of separate parts),
+    'assembly' (recursive decomposition of a large multi-part assembly via sub-agents + merge),
     'verify' (the build-stage verification discipline). Returns the skill text."""
     path = _SKILLS.get(topic)
     if path is None:

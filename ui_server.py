@@ -52,6 +52,9 @@ except Exception:
 _RUN = {"status": "idle", "result": None, "error": None, "prompt": None,
         "log": [], "start_ts": 0.0, "mode": "direct", "workflow_id": None}
 _LOCK = threading.Lock()
+# The Temporal watcher daemon thread (Task 1): tracked so the /run busy-check can detect a dead or
+# finished watcher and never let a stale "running" permanently wedge the UI.
+_WATCH_THREAD = None
 
 
 def _safe_label(label: str) -> str:
@@ -134,12 +137,51 @@ def _build_table(steps):
 
 def _recent_renders(since_ts, limit=6):
     try:
-        cands = [p for p in list(RENDERS.glob("solid-*.png")) + list(RENDERS.glob("output_*.png"))
+        # rglob: renders now live in per-run subfolders (renders/<run_label>/...); this also still
+        # matches any legacy top-level PNGs (backward-compat).
+        cands = [p for p in list(RENDERS.rglob("solid-*.png")) + list(RENDERS.rglob("output_*.png"))
                  if p.stat().st_mtime >= (since_ts - 2)]
         cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return cands[:limit]
     except Exception:
         return []
+
+
+def _render_url(path) -> str:
+    """The /render?path= argument for a render file, as a ROOT-relative path (renders/<label>/<name>)
+    so per-run subfolders resolve. _safe_serve still confines serving to renders/."""
+    p = Path(path)
+    try:
+        rel = p.relative_to(ROOT)
+    except ValueError:
+        try:
+            rel = Path("renders") / p.relative_to(RENDERS)
+        except ValueError:
+            rel = Path("renders") / p.name
+    return urllib.parse.quote(str(rel))
+
+
+def _resolve_render(png):
+    """Resolve a stored/derived render reference to an existing file under renders/ (subfolder-aware).
+    Accepts an absolute path, a ROOT-relative 'renders/...' string, or a bare name. Returns Path|None."""
+    if not png:
+        return None
+    try:
+        p = Path(png)
+        if p.is_absolute():
+            try:
+                p.relative_to(RENDERS)               # confine to renders/
+            except ValueError:
+                return None
+            return p if p.is_file() else None
+        cand = ROOT / png
+        if cand.is_file():
+            return cand
+        name = os.path.basename(str(png))            # fall back to a recursive basename search
+        hits = sorted(RENDERS.rglob(name), key=lambda q: q.stat().st_mtime, reverse=True)
+        return hits[0] if hits else None
+    except Exception:
+        return None
 
 
 # ----------------------------------------------------------------- Temporal glue (optional)
@@ -436,10 +478,18 @@ def _final_panel(result):
             links = []
             for stem in (f"output_{safe}", f"besteffort_{safe}"):
                 for ext in (".stl", ".step"):
-                    fp = EXPORTS / f"{stem}{ext}"
-                    if fp.exists():
-                        rel = urllib.parse.quote(f"exports/{stem}{ext}")
-                        links.append(f'<a href="/download?path={rel}">{stem}{ext}</a>')
+                    hits = sorted(EXPORTS.rglob(f"{stem}{ext}"), key=lambda q: q.stat().st_mtime, reverse=True)
+                    if hits:
+                        fp = hits[0]
+                        try:
+                            rel = fp.relative_to(ROOT)
+                        except ValueError:
+                            try:
+                                rel = Path("exports") / fp.relative_to(EXPORTS)
+                            except ValueError:
+                                rel = Path("exports") / fp.name
+                        rel_quote = urllib.parse.quote(str(rel))
+                        links.append(f'<a href="/download?path={rel_quote}">{stem}{ext}</a>')
             if links:
                 parts.append("<h2>Download</h2><p>" + " &nbsp; ".join(links) + "</p>")
     return "\n".join(parts)
@@ -482,7 +532,7 @@ def _status_page() -> bytes:
     if imgs:
         body += "<h2>Renders</h2><div class='imgs'>"
         for p in imgs:
-            rel = urllib.parse.quote(f"renders/{p.name}")
+            rel = _render_url(p)
             body += f"<img src='/render?path={rel}' alt='{html.escape(p.name)}'>"
         body += "</div>"
 
@@ -496,8 +546,12 @@ def _status_page() -> bytes:
                         "step")
             err = " !!" if s.get("hasError") else ""
             body += (f"<details><summary>step {html.escape(str(s['step']))}: "
-                     f"{html.escape(head.strip()[:90])}{err}</summary><pre>"
-                     + html.escape(s["code"][:6000]) + "</pre></details>")
+                     f"{html.escape(head.strip()[:90])}{err}</summary>"
+                     f"<pre>{html.escape(s['code'][:6000])}</pre>")
+            out_txt = s.get("output")
+            if out_txt:
+                body += f"<strong>Response:</strong><pre class='box'>{html.escape(str(out_txt)[:10000])}</pre>"
+            body += "</details>"
 
     if st["status"] == "done" and st["result"]:
         r = st["result"]
@@ -586,21 +640,32 @@ def _run_detail_page(run_id) -> bytes:
     if eps:
         links = []
         for ep in eps:
-            name = os.path.basename(str(ep))
-            rel = urllib.parse.quote(f"exports/{name}")
-            links.append(f"<a href='/download?path={rel}'>{html.escape(name)}</a>")
+            p = Path(ep)
+            name = p.name
+            try:
+                rel = p.relative_to(ROOT)
+            except ValueError:
+                try:
+                    rel = Path("exports") / p.relative_to(EXPORTS)
+                except ValueError:
+                    rel = Path("exports") / p.name
+            rel_quote = urllib.parse.quote(str(rel))
+            links.append(f"<a href='/download?path={rel_quote}'>{html.escape(name)}</a>")
         b.append("<p>Download model: " + " &nbsp; ".join(links) + "</p>")
 
     # ---- 2. Renders ---------------------------------------------------------
     title = run.get("title")
     if title:
         safe = _safe_label(title)
-        imgs = [RENDERS / f"{stem}.png" for stem in (f"output_{safe}", f"besteffort_{safe}")
-                if (RENDERS / f"{stem}.png").exists()]
+        imgs = []
+        for stem in (f"output_{safe}", f"besteffort_{safe}"):
+            hits = sorted(RENDERS.rglob(f"{stem}.png"), key=lambda q: q.stat().st_mtime, reverse=True)
+            if hits:
+                imgs.append(hits[0])
         if imgs:
             b.append("<h2>Render</h2><div class='imgs'>")
             for fp in imgs:
-                rel = urllib.parse.quote(f"renders/{fp.name}")
+                rel = _render_url(fp)
                 b.append(f"<img src='/render?path={rel}'>")
             b.append("</div>")
 
@@ -646,12 +711,10 @@ def _run_detail_page(run_id) -> bytes:
             cls = "ok" if v == "PASS" else "err"
             fc = ", ".join(e.get("failing_checks") or []) or "-"
             thumb = "-"
-            png = e.get("png")
-            if png:
-                name = os.path.basename(str(png))
-                if (RENDERS / name).exists():
-                    rel = urllib.parse.quote(f"renders/{name}")
-                    thumb = f"<a href='/render?path={rel}' target='_blank'>view</a>"
+            rp = _resolve_render(e.get("png"))
+            if rp:
+                rel = _render_url(rp)
+                thumb = f"<a href='/render?path={rel}' target='_blank'>view</a>"
             b.append(f"<tr><td>{html.escape(str(e.get('step')))}</td><td class='{cls}'>{v}</td>"
                      f"<td>{html.escape(fc)}</td><td>{html.escape(str(e.get('fidelity_status') or '-'))}</td>"
                      f"<td>{'minted' if e.get('token_minted') else '-'}</td><td>{thumb}</td></tr>")
@@ -806,15 +869,81 @@ def _ingest_quietly():
         pass
 
 
+def _apply_temporal_result(res):
+    """Map a finished ForgeCADRunWorkflow result onto _RUN (done/failed). PURE + offline-testable
+    (no Temporal calls). The workflow returns {'build': {'ok': bool, 'result'|'error': ...}, ...}."""
+    build = (res or {}).get("build") or {}
+    with _LOCK:
+        if build.get("ok"):
+            _RUN.update(status="done", result=(build.get("result") or {"ok": True}), error=None)
+        else:
+            _RUN.update(status="failed",
+                        error=str(build.get("error") or "the durable run did not complete cleanly"))
+
+
+def _await_temporal_result(workflow_id):
+    """Block (in the watcher daemon thread) until the Temporal workflow finishes; return its result
+    dict. Raises on workflow failure/termination or a lost connection (the caller marks it failed)."""
+    import asyncio
+    from temporalio.client import Client
+    addr = os.environ.get("TEMPORAL_ADDRESS", "localhost:7233")
+    ns = os.environ.get("TEMPORAL_NAMESPACE", "default")
+
+    async def _go():
+        client = await Client.connect(addr, namespace=ns)
+        handle = client.get_workflow_handle(workflow_id)
+        return await handle.result()
+
+    return asyncio.run(_go())
+
+
 def _watch_temporal(prompt, workflow_id):
-    """Lightweight watcher for a Temporal run: the real work happens in the worker; the UI reads
-    logs/renders/trace store. We just mark running and let /status reflect artifacts as they land."""
+    """Watcher for a durable Temporal run. The heavy work runs in the worker process; this daemon
+    thread (a) marks the run live, (b) AWAITS the workflow result so the UI learns when it finishes
+    — the fix for the UI staying 'running' forever — and (c) reflects done/failed into _RUN exactly
+    like the direct path, then ingests so it shows in /runs. Meanwhile /status keeps showing the
+    live build trace (per-step JSONL) + renders; the worker's full stdout is in
+    logs/temporal_worker.log."""
     with _LOCK:
         _RUN.update(status="running", result=None, error=None, prompt=prompt,
-                    log=[f"[temporal] workflow {workflow_id} submitted; watch the Temporal Web UI."],
+                    log=[f"[temporal] workflow {workflow_id} submitted; awaiting result. "
+                         f"Live build trace + renders appear below; full worker stdout is in "
+                         f"logs/temporal_worker.log."],
                     start_ts=time.time(), mode="temporal", workflow_id=workflow_id)
-    # We do not block on the workflow result here (the http.server thread must stay responsive);
-    # /status shows live artifacts. A future enhancement can poll the workflow handle for the result.
+    try:
+        res = _await_temporal_result(workflow_id)
+        _apply_temporal_result(res)
+    except Exception as e:
+        with _LOCK:
+            _RUN.update(status="failed",
+                        error=f"temporal watch failed ({type(e).__name__}: {e}); the workflow may "
+                              f"still have produced artifacts — check /runs and the Temporal Web UI.")
+    finally:
+        _ingest_quietly()   # fold this run into the trace store so it appears in /runs immediately
+
+
+def _start_watch_thread(prompt, workflow_id):
+    """Spawn + track the Temporal watcher daemon thread (enables the un-wedgeable busy-check)."""
+    global _WATCH_THREAD
+    t = threading.Thread(target=_watch_temporal, args=(prompt, workflow_id), daemon=True)
+    _WATCH_THREAD = t
+    t.start()
+    return t
+
+
+def _run_is_busy() -> bool:
+    """True only if a run is genuinely in progress. A Temporal run whose watcher thread has died is
+    NOT busy (so a crashed/finished watcher can never permanently wedge the UI), and neither is any
+    terminal status. This is the un-wedgeable guard the old `status=='running'` check lacked."""
+    with _LOCK:
+        status = _RUN.get("status")
+        mode = _RUN.get("mode") or ""
+    if status != "running":
+        return False
+    if mode.startswith("temporal"):
+        t = _WATCH_THREAD
+        return bool(t is not None and t.is_alive())
+    return True
 
 
 # ----------------------------------------------------------------- HTTP
@@ -993,9 +1122,7 @@ class Handler(BaseHTTPRequestHandler):
                 a = (data.get(f"a_{i}", [""])[0]).strip()
                 if q and a:
                     established_qa.append({"question": q, "answer": a})
-            with _LOCK:
-                busy = _RUN["status"] == "running"
-            if busy:
+            if _run_is_busy():
                 self._send(_page("<p class='err'>A run is already in progress. "
                                  "<a href='/status'>status</a></p>"))
                 return
@@ -1004,7 +1131,7 @@ class Handler(BaseHTTPRequestHandler):
             if use_temporal:
                 wid = _start_temporal(prompt, established_qa, image_path)
                 if wid:
-                    threading.Thread(target=_watch_temporal, args=(prompt, wid), daemon=True).start()
+                    _start_watch_thread(prompt, wid)
                     started_temporal = True
             if not started_temporal:
                 if use_temporal:

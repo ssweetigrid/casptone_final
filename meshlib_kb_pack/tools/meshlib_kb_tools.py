@@ -7,12 +7,23 @@ it never lets the RLM choose the verdict's checks.
 import json
 import os
 import re
+import sys
+
+# Reuse the GENERAL enrichment (normalization + concept expansion) if available; fail-open to the
+# local tokenizer so this pack stays usable standalone (no hard cross-pack dependency).
+try:
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "cadquery_kb_pack", "tools"))
+    import kb_enrich as _enrich
+except Exception:
+    _enrich = None
 
 _KB = os.environ.get("MESHLIB_KB",
                      os.path.join(os.path.dirname(__file__), "..", "knowledge", "meshlib_kb.json"))
 
 
 def _tok(s):
+    if _enrich is not None:
+        return _enrich.expand_tokens(_enrich.tokenize(s))
     return [t for t in re.findall(r"[a-z0-9]+", (s or "").lower()) if len(t) > 1]
 
 
@@ -39,8 +50,17 @@ class KB:
             if s > 0:
                 scored.append((s, e))
         scored.sort(key=lambda x: -x[0])
-        return [{"id": e["id"], "signature": e["signature"], "summary": e["summary"][:160],
-                 "category": e["category"]} for _, e in scored[:k]]
+        hits = [self._hit(e) for _, e in scored[:k]]
+        # NEVER-empty: a miss returns representative entries (not []), so the agent always sees what
+        # the verification KB offers instead of hitting a dead-end.
+        if not hits:
+            hits = [self._hit(e) for e in self.api[:k]]
+        return hits
+
+    @staticmethod
+    def _hit(e):
+        return {"id": e["id"], "signature": e["signature"], "summary": e["summary"][:160],
+                "category": e["category"]}
 
     def doc(self, id_or_name):
         e = self._by_id.get(id_or_name)

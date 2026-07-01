@@ -44,6 +44,7 @@ def run_pipeline_activity(prompt: str, qa: list, reference_image_path: str = Non
     _ensure_path()
     import orchestrator
     try:
+        os.environ["FORGECAD_RUN_LABEL"] = activity.info().workflow_id
         result = orchestrator.run_pipeline(prompt, qa or [], reference_image_path=reference_image_path)
         return {"ok": True, "result": result if isinstance(result, dict) else {"ok": True}}
     except orchestrator.PipelineError as e:
