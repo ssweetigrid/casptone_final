@@ -43,6 +43,7 @@ LOGS = ROOT / "logs"
 RENDERS = ROOT / "renders"
 EXPORTS = ROOT / "exports"
 
+print("Starting ForgeCAD UI server, loading 3D kernels (this may take a few seconds)...", flush=True)
 import orchestrator  # noqa: E402
 try:
     import plan_store  # noqa: E402
@@ -1149,7 +1150,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     port = int(os.environ.get("FORGECAD_UI_PORT", "8765"))
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"ForgeCAD UI running at http://127.0.0.1:{port}/  (local only; Ctrl+C to stop)")
+    print(f"ForgeCAD UI running at http://127.0.0.1:{port}/  (local only; Ctrl+C to stop)", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
