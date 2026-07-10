@@ -201,7 +201,16 @@ def generate_task_instructions(user_prompt, established_block="", reference_bloc
         "       import json",
         "       async def call(s,t,**k):",
         "           r = await mcp_call(s,t,**k); return json.loads(r) if isinstance(r, str) else r",
-        "       async def build_verify(P): return await call('geometry_kernel','build_verify_render', plan=P)",
+        "       async def build_verify(P):",
+        "           r = await call('geometry_kernel','build_verify_render', plan=P)",
+        "           # REQUIRED: never print only verdict — form gate lives in agent_card",
+        "           print(r.get('agent_card') or {",
+        "               'geometry_verdict': r.get('verdict'),",
+        "               'form_status': (r.get('fidelity') or {}).get('status'),",
+        "               'auto_final_ok': r.get('auto_final_ok'),",
+        "               'must_do': (r.get('next_action') or '')[:400],",
+        "           })",
+        "           return r",
         "       async def validate(P): return await call('host_tools','validate_plan', plan=P)",
         "       async def compile_joints(parts=None, joints=None, nodes=None, **kw):",
         "           return await call('host_tools','compile_joints', parts=parts or {}, joints=joints or [],",
@@ -212,19 +221,44 @@ def generate_task_instructions(user_prompt, established_block="", reference_bloc
         "       load_skill('joints') if needed; compile_joints or multi-part attach; then build_verify.",
         "       Do NOT invent tube Euler; do NOT dump all features under one part= name.",
         "       single solid with N blades/teeth -> hub + ONE feature + radial pattern (load_skill patterns).",
-        "  3. validate then build_verify EARLY. Iterate on checks + next_action (+ joint_reports if present).",
-        "  4. On PASS: P['verification_token']=v['verification_token'] (change NOTHING else) and FINAL(P).",
+        "       hand-held freeform (mouse/phone/mug/shell) -> prefer assembly_kind=single_solid + loft/revolve",
+        "       contoured shell FIRST; do not ship a bag-of-boxes assembly as success.",
+        "  3. validate then build_verify EARLY. Iterate on agent_card + checks (+ joint_reports if present).",
+        "  4. On geometry PASS:",
+        "       - if auto_final_ok / form_status==pass: P['verification_token']=v['verification_token']; FINAL(P)",
+        "       - if form_status==reject / auto_final_ok==false: FORM_GATE — MUST refine from",
+        "         missing_features_structured (not only attach offsets). FINAL only when form passes,",
+        "         OR budget nearly exhausted with assumptions including form_needs_review.",
         "  5. Lazy skills only when needed: joints | patterns | freeform | assembly | verify.",
         "",
-        "THE TOKEN CONTRACT: ONLY build_verify_render verdict PASS + verbatim verification_token on the",
-        "EXACT plan. Fabricated/altered tokens are discarded. Tool name: build_verify_render (ONE underscore).",
-        "trust_tier needs_review is advisory for delivery; certified requires form not rejected.",
+        "THE TOKEN CONTRACT: geometry PASS + verbatim verification_token on the EXACT plan.",
+        "SUCCESS FINAL also requires form acceptance (auto_final_ok) unless budget-end form_needs_review.",
+        "Never treat interpenetration-clean alone as 'looks like the request'. Print agent_card every BVR.",
         "",
         "--- THIS RUN (the only part that changes per request) ---",
     ]
+    freeform_hint = _freeform_prior_hint(user_prompt)
     variable = [f"The user wants to design: '{user_prompt}'.",
+                freeform_hint,
                 established_block, reference_block, edit_block]
     return chr(10).join(static + variable)
+
+
+def _freeform_prior_hint(user_prompt: str) -> str:
+    """Capability prior: consumer freeform objects should start as single_solid shells."""
+    p = (user_prompt or "").lower()
+    keys = (
+        "mouse", "phone", "mug", "cup", "bottle", "helmet", "controller", "gamepad",
+        "remote", "case", "enclosure", "shell", "knob", "vase", "bowl", "headset",
+    )
+    if not any(k in p for k in keys):
+        return ""
+    return (
+        "FREEFORM PRIOR for this request: prefer assembly_kind='single_solid' with a contoured "
+        "main body (lofted_sections / revolved_profile / freeform skill) first. Buttons/wheels "
+        "should integrate into the shell (cuts/joins), not float as separate slabs. If form critic "
+        "rejects blocky/floating parts, change decomposition — do not only nudge attach offsets."
+    )
 
 
 CLARIFIER_ROLE = (
@@ -821,10 +855,29 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
     except Exception as e:
         print(f"Plan-store save warning (non-fatal): {e}")
 
-    # Geometry can be certified-looking only when no freeform AND host form critic is not available
-    # here (in-loop fidelity already set needs_review). Default needs_review for product honesty —
-    # UI requires human Approve for platform PASS.
-    trust_tier = "needs_review" if plan_dict.get("contains_freeform", False) else "needs_review"
+    # Host form critic on the delivered render (honest Geometry vs Form for UI/review).
+    form_status = None
+    form_notes = None
+    form_missing = []
+    auto_final_ok = None
+    trust_tier = "needs_review"
+    try:
+        from cad_kernel import fidelity as _fid
+        if rendered and Path(rendered).exists():
+            _fc = _fid.critique([rendered], measured_bbox=verify_report.get("measured_bbox"))
+            form_status = (_fc or {}).get("status")
+            form_notes = (_fc or {}).get("notes")
+            form_missing = (_fc or {}).get("missing_major_features") or []
+            trust_tier = "certified" if form_status == "pass" else "needs_review"
+            auto_final_ok = form_status == "pass"
+            print(f"Form critic: status={form_status} trust_tier={trust_tier}")
+            if form_notes:
+                print(f"  notes: {form_notes}")
+    except Exception as e:
+        print(f"Form critic post-pass skipped: {e}")
+        form_status = "unavailable"
+        auto_final_ok = True  # vision down — do not block delivery reporting
+
     # Success: the agent FINAL'd a verified plan, so the checkpoint is no longer needed.
     try:
         if os.path.exists(checkpoint_path):
@@ -833,7 +886,8 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
         pass
     print("\n" + "=" * 40 + "\nPIPELINE COMPLETED SUCCESSFULLY\n" + "=" * 40)
     print(f"Title: {plan_dict.get('title', 'Untitled')}")
-    print(f"Steps: {len(build_result['steps'])}  Verdict: {verify_report['verdict']}  Trust: {trust_tier}")
+    print(f"Steps: {len(build_result['steps'])}  Geometry: {verify_report['verdict']}  "
+          f"Form: {form_status}  Trust: {trust_tier}")
     print("Product PASS requires human review (STL + render + report) in the UI.")
     print(f"Usage: {result.get('usage')}")
     usage_summary = None
@@ -869,6 +923,11 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
         "verdict": verify_report["verdict"],
         "geometry_status": "PASS" if verify_report.get("verdict") == "PASS" else "FAIL",
         "geometry_checks": geom_checks,
+        "form_status": form_status,
+        "fidelity_status": form_status,
+        "fidelity_notes": form_notes,
+        "fidelity_missing": form_missing,
+        "auto_final_ok": auto_final_ok,
         "trust_tier": trust_tier,
         "human_status": "pending",
         "render": rendered,

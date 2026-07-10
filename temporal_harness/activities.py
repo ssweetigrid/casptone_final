@@ -5,10 +5,18 @@ Fine-grained RLM tool steps are NOT Temporal activities (history explosion). The
 recorded via tracer.emit (SQLite + in-memory) and surface here as activity.heartbeat details
 on the long rlm_pipeline stage.
 
+CRITICAL — heartbeats and threads:
+  temporalio stores activity context in contextvars. A plain threading.Thread does NOT inherit
+  that context, so activity.heartbeat() raises RuntimeError("Not in activity context") and is
+  silently swallowed → after heartbeat_timeout the server kills a still-healthy RLM run
+  (see forgecad-ui-1783726543994: exact 10m Heartbeat timeout while renders continued).
+  Always start the HB thread with contextvars.copy_context().run(...).
+
 On failure/timeout/cancel: promote best-effort checkpoint into exports/<run_id>/ and write a
 review package so the run never ends with an empty exports folder + silent "Running" forever.
 """
 
+import contextvars
 import os
 import sys
 import threading
@@ -129,6 +137,80 @@ def clarify_activity(prompt: str) -> list:
         return []
 
 
+def _start_heartbeat_thread(rid: str, stop: threading.Event, interval_s: float = 8.0):
+    """Background heartbeats that KEEP the Temporal activity context.
+
+    MUST use contextvars.copy_context().run — plain Thread() loses activity context and
+    every heartbeat fails with RuntimeError → server Heartbeat timeout after N minutes
+    while RLM is still healthy (root cause of recurring WorkflowFailureError).
+    """
+    hb_ok = {"n": 0}
+    hb_errors = []
+
+    def _heartbeat_loop():
+        consecutive_fail = 0
+        while not stop.is_set():
+            try:
+                last = {}
+                try:
+                    from temporal_harness import tracer
+                    last = tracer.last_event(rid) or {}
+                except Exception:
+                    pass
+                activity.heartbeat({
+                    "run_id": rid,
+                    "tool": last.get("tool") or last.get("event_type"),
+                    "event_type": last.get("event_type"),
+                    "verdict": last.get("verdict"),
+                    "failing_checks": last.get("failing_checks"),
+                    "ts": last.get("ts") or time.time(),
+                    "hb_ok_count": hb_ok["n"] + 1,
+                })
+                hb_ok["n"] += 1
+                consecutive_fail = 0
+                if hb_ok["n"] == 1:
+                    activity.logger.info(
+                        f"[forgecad-hb] first heartbeat OK for {rid} (context-aware thread)")
+            except Exception as e:
+                name = type(e).__name__
+                msg = f"{name}: {e}"
+                hb_errors.append(msg)
+                consecutive_fail += 1
+                # Log first failure and every 5th thereafter — never silent forever
+                if consecutive_fail == 1 or consecutive_fail % 5 == 0:
+                    try:
+                        activity.logger.warning(
+                            f"[forgecad-hb] heartbeat failed ({consecutive_fail}x) for {rid}: {msg}")
+                    except Exception:
+                        print(f"[forgecad-hb] heartbeat failed ({consecutive_fail}x) "
+                              f"for {rid}: {msg}", file=sys.stderr, flush=True)
+                # Terminal activity errors: stop looping
+                if any(x in name for x in ("Cancel", "Complete", "Rejected", "NotFound")):
+                    break
+                if "Not in activity context" in str(e):
+                    # Programming error — will never recover without copy_context
+                    print(
+                        "[forgecad-hb] FATAL: Not in activity context — heartbeats cannot work. "
+                        "Thread must be started with contextvars.copy_context().run(...).",
+                        file=sys.stderr, flush=True,
+                    )
+                    break
+            if stop.wait(interval_s):
+                break
+        return hb_ok["n"], list(hb_errors)
+
+    # Capture activity contextvars from the activity thread BEFORE spawning
+    ctx = contextvars.copy_context()
+    hb = threading.Thread(
+        target=ctx.run,
+        args=(_heartbeat_loop,),
+        name="forgecad-hb",
+        daemon=True,
+    )
+    hb.start()
+    return hb, hb_ok, hb_errors
+
+
 @activity.defn
 def run_pipeline_activity(prompt: str, qa: list, reference_image_path: str = None) -> dict:
     """Full RLM + host pipeline. Heartbeats stream last tracer events into Temporal UI.
@@ -148,58 +230,64 @@ def run_pipeline_activity(prompt: str, qa: list, reference_image_path: str = Non
         os.environ["FORGECAD_USER_ID"] = os.environ.get("FORGECAD_USER", "default")
     tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_pipeline_start"})
 
+    # Immediate heartbeat on the activity thread (does not depend on the HB thread)
+    try:
+        activity.heartbeat({"run_id": rid, "phase": "pipeline_start", "ts": time.time()})
+    except Exception as e:
+        print(f"[forgecad-hb] initial main-thread heartbeat failed: {e}", file=sys.stderr, flush=True)
+
     stop = threading.Event()
-    hb_errors = []
-
-    def _heartbeat_loop():
-        # Immediate first heartbeat so a kill within the first few minutes is still detected
-        while True:
-            try:
-                last = tracer.last_event(rid) or {}
-                activity.heartbeat({
-                    "run_id": rid,
-                    "tool": last.get("tool") or last.get("event_type"),
-                    "event_type": last.get("event_type"),
-                    "verdict": last.get("verdict"),
-                    "failing_checks": last.get("failing_checks"),
-                    "ts": last.get("ts") or time.time(),
-                })
-            except Exception as e:
-                name = type(e).__name__
-                hb_errors.append(f"{name}: {e}")
-                if "Cancel" in name or "Complete" in name or "Activity" in name:
-                    break
-            if stop.wait(8.0):
-                break
-
-    hb = threading.Thread(target=_heartbeat_loop, name="forgecad-hb", daemon=True)
-    hb.start()
+    hb, hb_ok, hb_errors = _start_heartbeat_thread(rid, stop, interval_s=8.0)
     result = None
     err = None
     try:
         result = orchestrator.run_pipeline(
             prompt, qa or [], reference_image_path=reference_image_path, run_label=rid,
         )
-        tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_pipeline_ok"},
+        # Final main-thread heartbeat before return
+        try:
+            activity.heartbeat({
+                "run_id": rid, "phase": "pipeline_done",
+                "ok": bool(isinstance(result, dict) and result.get("ok")),
+                "hb_ok_count": hb_ok.get("n"),
+                "ts": time.time(),
+            })
+        except Exception:
+            pass
+        tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_pipeline_ok",
+                                                   "hb_ok_count": hb_ok.get("n")},
                     verdict="PASS" if (isinstance(result, dict) and result.get("ok")) else None)
-        return {"ok": True, "result": result if isinstance(result, dict) else {"ok": True}}
+        return {
+            "ok": True,
+            "result": result if isinstance(result, dict) else {"ok": True},
+            "hb_ok_count": hb_ok.get("n"),
+        }
     except orchestrator.PipelineError as e:
         err = f"PipelineError: {e}"
         tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_pipeline_fail", "error": str(e)})
         arts = _write_failure_artifacts(
             rid, prompt, err,
             result={"log_file": getattr(e, "log_file", None)})
-        return {"ok": False, "error": err, "artifacts": arts}
+        return {"ok": False, "error": err, "artifacts": arts, "hb_ok_count": hb_ok.get("n")}
     except Exception as e:
         err = f"{type(e).__name__}: {e}"
         tracer.emit(rid, "pipeline_phase",
                     detail={"phase": "rlm_pipeline_error", "error": err})
         arts = _write_failure_artifacts(rid, prompt, err)
-        return {"ok": False, "error": err, "artifacts": arts}
+        return {"ok": False, "error": err, "artifacts": arts, "hb_ok_count": hb_ok.get("n"),
+                "hb_errors_tail": (hb_errors or [])[-5:]}
     finally:
         stop.set()
-        # Note: Temporal cancel/timeout may not run Python finally if the process is killed.
-        # Dual-stack + single address fix is what prevents the long zombie case.
+        try:
+            hb.join(timeout=2.0)
+        except Exception:
+            pass
+        if hb_ok.get("n", 0) == 0:
+            print(
+                f"[forgecad-hb] WARNING: zero successful heartbeats for {rid}. "
+                f"errors={hb_errors[:3]!r}. Temporal will kill long runs.",
+                file=sys.stderr, flush=True,
+            )
 
 
 # Alias for newer naming in docs / workflows that prefer rlm_*

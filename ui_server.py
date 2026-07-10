@@ -717,15 +717,27 @@ def _humanize_temporal_error(err: str) -> str:
         )
     if "heartbeat" in e and "timeout" in e:
         return (
-            "Activity heartbeat timeout — usually the Temporal worker process was restarted "
-            "or crashed while this run was still going (killing the worker kills ALL concurrent "
-            "durable runs). Do not restart the worker while jobs are running. "
-            "Start Temporal once, leave it up, then submit multiple runs. Details: " + (err or "")
+            "Temporal heartbeat timeout: the durable activity stopped reporting progress for too "
+            "long. Often this was a worker bug (heartbeats from a thread without activity context) "
+            "— fixed in current code: restart the worker once (`./scripts/forgecad down && up`). "
+            "It is NOT necessarily a bad design: check renders/<run_id>/ and "
+            "exports/<run_id>/besteffort_* for partial artifacts. Prefer direct mode for long demos "
+            "if Temporal is not restarted. Details: " + (err or "")
+        )
+    if "activity task timed out" in e or "activityerror" in e:
+        return (
+            "Temporal activity timed out (start-to-close or heartbeat). The agent may still have "
+            "written renders/exports under this run_id. Restart worker with current code, or use "
+            "direct mode. Details: " + (err or "")
         )
     if "workflow execution failed" in e or "workflowfailure" in e:
+        # Nested heartbeat often appears only in the cause string
+        if "heartbeat" in e:
+            return _humanize_temporal_error("activity heartbeat timeout: " + (err or ""))
         return (
-            "Durable workflow failed. Check worker is current and was not restarted mid-run. "
-            "Details: " + (err or "")
+            "Durable workflow failed. Common causes: (1) heartbeat timeout on long runs — restart "
+            "worker with current heartbeat fix; (2) stale worker missing activities; (3) dual "
+            "Temporal stacks. Check renders/exports for this run_id. Details: " + (err or "")
         )
     return err or "unknown Temporal error"
 
@@ -2066,6 +2078,10 @@ def _register_review_from_result(prompt, result, error=None, start_ts=None, run_
         trust = "needs_review"
         verdict = None
         log_file = None
+        fid_status = None
+        fid_notes = None
+        fid_missing = []
+        auto_final_ok = None
         if isinstance(result, dict):
             title = result.get("title")
             exports = list(result.get("exports") or [])
@@ -2078,6 +2094,10 @@ def _register_review_from_result(prompt, result, error=None, start_ts=None, run_
             checks = result.get("geometry_checks") or []
             trust = result.get("trust_tier") or "needs_review"
             log_file = result.get("log_file")
+            fid_status = result.get("fidelity_status") or result.get("form_status")
+            fid_notes = result.get("fidelity_notes")
+            fid_missing = result.get("fidelity_missing") or []
+            auto_final_ok = result.get("auto_final_ok")
         if rid:
             for p in _all_run_renders(run_label=rid)[:24]:
                 renders.append(str(p))
@@ -2096,19 +2116,28 @@ def _register_review_from_result(prompt, result, error=None, start_ts=None, run_
                         continue
             seen.add(r)
             rend_u.append(r)
+        extra = {}
+        if error:
+            extra["error"] = error
+        if auto_final_ok is not None:
+            extra["auto_final_ok"] = auto_final_ok
+        if result and isinstance(result, dict) and result.get("form_status"):
+            extra["form_status"] = result.get("form_status")
         pkg = review_store.build_package_from_run(
             run_key=run_key,
             prompt=prompt,
             title=title,
             geometry_status=geom if not error else "FAIL",
             geometry_checks=checks,
-            fidelity_status=None,
+            fidelity_status=fid_status,
+            fidelity_notes=fid_notes,
+            fidelity_missing=fid_missing,
             trust_tier=trust,
             render_paths=rend_u,
             export_paths=exports,
             log_file=log_file,
             verdict=verdict,
-            extra={"error": error} if error else {},
+            extra=extra or None,
         )
         return pkg.get("run_key")
     except Exception as e:
@@ -2210,16 +2239,34 @@ def _ingest_quietly():
 def _apply_temporal_result(res, run_id=None):
     """Map a finished ForgeCADRunWorkflow result onto _RUN (+ registry). PURE + offline-testable."""
     build = (res or {}).get("build") or {}
+    export = (res or {}).get("export") or {}
     err = None
     resu = None
+    # Soft-fail workflows return ok=False at top level after finalize (no WorkflowFailureError)
+    top_ok = (res or {}).get("ok")
     if build.get("ok"):
         resu = build.get("result") or {"ok": True}
+        if isinstance(resu, dict) and export:
+            resu = {**resu, "export_finalize": export}
         st = "done"
         _focus_run_if_idle_or_same(run_id, status="done", result=resu, error=None)
     else:
-        err = str(build.get("error") or "the durable run did not complete cleanly")
+        raw = str(
+            build.get("error")
+            or (res or {}).get("error")
+            or "the durable run did not complete cleanly"
+        )
+        err = _humanize_temporal_error(raw)
+        # Attach export note so user knows besteffort may exist
+        files = export.get("files") if isinstance(export, dict) else None
+        if files:
+            err = (err + f" Artifacts on disk: exports/{run_id or ''}/ "
+                   f"({', '.join(str(f) for f in files[:8])}).")
+        elif run_id:
+            err = err + f" Check renders/{run_id}/ and exports/{run_id}/ for partial output."
         st = "failed"
-        _focus_run_if_idle_or_same(run_id, status="failed", error=err)
+        _focus_run_if_idle_or_same(run_id, status="failed", error=err,
+                                   result={"ok": False, "export_finalize": export} if export else None)
     if REGISTRY is not None and run_id:
         if st == "done":
             lf = resu.get("log_file") if isinstance(resu, dict) else None

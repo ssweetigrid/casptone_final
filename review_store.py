@@ -82,8 +82,20 @@ def product_label(pkg: Optional[Dict[str, Any]]) -> Dict[str, str]:
             "level": "fail",
             "detail": pkg.get("human_notes") or "Human rejected release",
         }
-    # Geometry OK, awaiting human
+    # Geometry OK, awaiting human — surface form separately from geometry
     detail = "; ".join(issues[:5]) if issues else ""
+    if fidelity == "reject":
+        return {
+            "label": "Geometry PASS · Form REJECT",
+            "level": "warn",
+            "detail": detail or (pkg.get("fidelity_notes") or "Form critic rejected — not product PASS"),
+        }
+    if fidelity == "pass" and human == "pending":
+        return {
+            "label": "Geometry PASS · Form OK — await approve",
+            "level": "review",
+            "detail": detail or "Host form critic accepted; human still required for product PASS",
+        }
     if fidelity == "reject" or (pkg.get("trust_tier") == "needs_review"):
         return {
             "label": "Needs human review",

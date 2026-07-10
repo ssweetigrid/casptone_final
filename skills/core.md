@@ -92,12 +92,17 @@ MCP on `geometry_kernel` (await; PARSE) — ground truth:
    one `part=` label.
 3. `c = await compile_joints(...)` → if `c["ok"]`, `P = c["plan"]`; else fix `c["errors"]`.
 4. `validate` → `build_verify`. On FAIL: `joint_reports` / checks → edit **joints/nodes**, recompile.
-5. PASS → embed token → FINAL.
+5. Geometry PASS → read `agent_card` / `auto_final_ok` → only then embed token → FINAL if form OK.
 
 ### Path S — one solid with repeated features (impeller, gear, fan, turbine)
 1. `single_solid`: hub/core primitive → cuts → **one** blade/tooth feature + radial `pattern` join
    (`load_skill("patterns")`). Prefer `twisted_loft` / loft / revolve over box slabs when form is radial.
-2. validate → build_verify → token → FINAL.
+2. validate → build_verify → print agent_card → token → FINAL only if auto_final_ok.
+
+### Path F — hand-held freeform (mouse, phone shell, mug, controller)
+1. Prefer `single_solid` contoured shell (loft/revolve/freeform) first — not bag-of-boxes assembly.
+2. Integrate buttons/wheels via cuts/joins into the shell; avoid floating slabs.
+3. On FORM_GATE (form reject): change shape/decomposition, not only attach offsets.
 
 ### Shared craft (both paths)
 - Primitives for exact interfaces; `load_skill("freeform")` custom only for local freeform shape
@@ -106,8 +111,9 @@ MCP on `geometry_kernel` (await; PARSE) — ground truth:
 - Modifiers (fillet/chamfer/shell) after the body they refine.
 - Reference form brief: match structure, proportions, orientation; avoid blocky placeholders.
 
-**Standard steps when not using compile_joints:** draft `P` → `validate` → `build_verify` → fix
-checks / `next_action` → on PASS embed `verification_token` and `FINAL(P)`.
+**Standard steps when not using compile_joints:** draft `P` → `validate` → `build_verify` →
+**always print `agent_card`** (never only `verdict`) → fix geometry FAIL or FORM_GATE → on
+`auto_final_ok` embed `verification_token` and `FINAL(P)`. Form reject is not SUCCESS.
 
 On **verdict FAIL**:
 - islands / component_count / assembly_structure → multi-body under one part, or need mates/joints
@@ -118,17 +124,16 @@ Do not re-submit an identical plan.
 
 ## When to stop — your termination contract (there is NO fixed retry count)
 Decide for yourself, in this priority order:
-1. **SUCCESS** — verdict PASS and faithful to the request. `FINAL(P)`. The only good stop.
+1. **SUCCESS** — geometry PASS **and** `auto_final_ok` / form_status pass (faithful form).
+   Embed token → `FINAL(P)`. The only good stop. Geometry PASS alone is not enough if form rejects.
 2. **BUDGET** — your step banner shows how many calls remain. Before they run out, `FINAL` the
-   best PASSing candidate you have built so far. Never get force-stopped with nothing FINAL'd.
-3. **NO-PROGRESS** — track the failing checks after each verify. If the SAME check still fails
-   after you have tried TWO genuinely different strategies for it (e.g. primitive->custom, a
-   different decomposition, or a dimension change), STOP repeating. Pivot, or `FINAL` the best
-   sound candidate and record the residual issue in `assumptions`. Never re-issue a fix that
-   already failed unchanged — that is the one forbidden move.
-4. **IMPOSSIBLE** — if two requirements cannot both hold (e.g. a declared bbox that cannot
-   contain the required features, or watertightness for an intentionally open shape), do not
-   loop. `FINAL` the closest sound plan and state the contradiction in `assumptions`.
+   best PASSing candidate you have, with `assumptions` noting `form_needs_review` if form still
+   rejects. Never get force-stopped with nothing FINAL'd.
+3. **NO-PROGRESS** — track failing geometry checks **and** form reject themes. If the SAME form
+   issues (blocky/floating) persist after TWO different strategies, change decomposition
+   (e.g. single_solid shell), do not only nudge attach offsets. Never re-issue an unchanged plan.
+4. **IMPOSSIBLE** — if two requirements cannot both hold, `FINAL` the closest sound plan and state
+   the contradiction in `assumptions`.
 
 ## Placement — prefer joint tools for multi-part layout (capability)
 For multi-part objects (furniture, frames, wheels/axles, peg-in-hole, mug+handle, vehicles…),
@@ -221,9 +226,10 @@ among candidates with the native `select_best_candidate(results)`. For large mul
    - It takes `plan=...` only (the kernel derives bbox + part count). There is NO `render_format`.
    - On PASS, read the token from `v["verification_token"]` (NOT `v["token"]` / `v["result"]`).
    (The host now tolerates these specific mistakes, but use the correct form — do not rely on it.)
-5. `FINAL(P)` passes the variable, not the string "P". THE TOKEN CONTRACT: the only way to
-   FINAL is to call `build_verify_render`, get `verdict=="PASS"`, copy the returned
-   `verification_token` verbatim into `P["verification_token"]`, and FINAL that EXACT plan. The
+5. `FINAL(P)` passes the variable, not the string "P". THE TOKEN CONTRACT: call
+   `build_verify_render`, get geometry PASS + token, **print agent_card**, and only SUCCESS-FINAL
+   when `auto_final_ok` (form pass) — or budget-end with form_needs_review. Copy
+   `verification_token` verbatim into `P["verification_token"]` and FINAL that EXACT plan. The
    host re-verifies the token against the plan; a missing, fabricated, or altered-plan token is
    rejected and the whole run is DISCARDED. You cannot guess the token (it is signed with a
    secret you do not have) — there is no shortcut around actually building + verifying.

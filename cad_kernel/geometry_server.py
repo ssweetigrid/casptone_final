@@ -142,6 +142,99 @@ def _trace_bvr(event_type, **kw):
 
 
 
+
+def _form_final_policy() -> str:
+    """How form critic interacts with auto-FINAL.
+
+    refine_first (default): geom PASS still mints a token (salvage), but auto_final_ok=false
+      when form rejects — agent must refine; budget-end FINAL only with form_needs_review.
+    advisory: legacy MAY FINAL on form reject (debug / A-B).
+    hard: no token unless form passes (escape hatch; not default).
+    """
+    p = (os.environ.get("FORGECAD_FORM_FINAL_POLICY") or "refine_first").strip().lower()
+    if p in ("refine_first", "advisory", "hard"):
+        return p
+    return "refine_first"
+
+
+def _attach_agent_card(out: dict, *, geom_pass: bool, fidelity: dict = None,
+                       token_present: bool = False) -> dict:
+    """Put a truncation-proof summary LAST so RLM 'last 1500 chars' still shows form gate.
+
+    Also sets top-level geometry_verdict / form_status / auto_final_ok for easy res.get().
+    """
+    fidelity = fidelity or {}
+    form_status = fidelity.get("status") if fidelity else None
+    if not geom_pass:
+        form_status = form_status or "n/a"
+    elif not form_status:
+        form_status = "unavailable"
+
+    fidelity_pass = form_status == "pass"
+    fidelity_reject = form_status == "reject"
+    policy = _form_final_policy()
+
+    if not geom_pass:
+        auto_final_ok = False
+        delivery_tier = "geom_fail"
+        must_do = "FIX_GEOMETRY: read next_action + report.checks; re-verify. No token yet."
+    elif fidelity_pass:
+        auto_final_ok = True
+        delivery_tier = "certified"
+        must_do = "FINAL_OK: form accepted. Embed verification_token on THIS exact plan and FINAL."
+    elif fidelity_reject:
+        if policy == "advisory":
+            auto_final_ok = True
+            delivery_tier = "needs_review"
+            must_do = (
+                "FORM_REJECT_ADVISORY: form critic rejected; you MAY FINAL with needs_review "
+                "or refine toward certified."
+            )
+        else:
+            auto_final_ok = False
+            delivery_tier = "needs_review"
+            must_do = (
+                "FORM_GATE: geometry is sound but form critic REJECTED (blocky/floating/"
+                "not recognizable). MUST refine using fidelity.missing_features_structured "
+                "and notes — prefer single_solid contoured shell for hand-held freeform; "
+                "do NOT only nudge attach offsets. Do NOT FINAL yet unless budget is nearly "
+                "exhausted AND assumptions include form_needs_review. "
+                "SUCCESS requires form_status=pass (auto_final_ok=true)."
+            )
+    else:
+        auto_final_ok = True if policy != "hard" else False
+        delivery_tier = "geom_only"
+        must_do = (
+            "FORM_UNAVAILABLE: geometry PASS but visual form check unavailable. "
+            "You may FINAL with needs_review, or re-verify if vision recovers."
+        )
+
+    if policy == "hard" and geom_pass and fidelity_reject:
+        out.pop("verification_token", None)
+        out.pop("token", None)
+        token_present = False
+        auto_final_ok = False
+
+    na = (out.get("next_action") or "")
+    na_short = na if len(na) <= 400 else (na[:397] + "...")
+
+    out["geometry_verdict"] = "PASS" if geom_pass else "FAIL"
+    out["form_status"] = form_status
+    out["auto_final_ok"] = bool(auto_final_ok)
+    out["delivery_tier"] = delivery_tier
+    out["agent_card"] = {
+        "geometry_verdict": out["geometry_verdict"],
+        "form_status": form_status,
+        "auto_final_ok": bool(auto_final_ok),
+        "delivery_tier": delivery_tier,
+        "token_present": bool(token_present and out.get("verification_token")),
+        "must_do": must_do,
+        "next_action_short": na_short,
+        "policy": policy,
+    }
+    return out
+
+
 def _record_and_advise(plan_hash: str, failing_checks: list, verdict_pass: bool) -> str:
     """Update the ledger with this attempt's outcome and return a structured next_action
     string. `failing_checks` is the list of failing check names (empty on PASS)."""
@@ -407,20 +500,48 @@ def _build_verify_render_impl(plan: dict, declared_bbox: list = None,
         if fidelity_reject:
             out["trust_tier"] = "needs_review"  # explicit: form reject => never certified
 
-    # The ledger sees the GEOMETRY verdict (fidelity is advisory, not a failing check).
+    # Ledger uses geometry verdict; form gate is separate (agent_card / auto_final_ok).
+    policy = _form_final_policy()
     base_advice = _record_and_advise(plan_hash, failing, verdict_pass=final_pass)
     if geom_pass and fidelity_reject:
-        miss = ", ".join(fidelity.get("missing_major_features") or []) or "(unspecified)"
-        out["next_action"] = (
-            "verdict PASS (sound + coherent) — TOKEN ISSUED; this is deliverable now as "
-            "trust_tier='needs_review'. FIDELITY REVIEW (advisory) says the form could match the "
-            f"request more closely: {miss}. {fidelity.get('notes', '')} You MAY embed the token and "
-            "FINAL now, OR refine the form (contour/round/orient — do NOT drop requested features) "
-            "and re-verify to earn trust_tier='certified'. " + base_advice)
+        miss_list = (fidelity or {}).get("missing_major_features") or []
+        structured = (fidelity or {}).get("missing_features_structured") or []
+        if structured and isinstance(structured, list):
+            bits = []
+            for s in structured[:6]:
+                if isinstance(s, dict):
+                    bits.append(f"{s.get('part')}: {s.get('issue')} -> {s.get('fix')}")
+                else:
+                    bits.append(str(s))
+            miss = "; ".join(bits) if bits else ", ".join(str(x) for x in miss_list) or "(unspecified)"
+        else:
+            miss = ", ".join(str(x) for x in miss_list) if miss_list else "(unspecified)"
+        notes = (fidelity or {}).get("notes") or ""
+        if policy == "advisory":
+            out["next_action"] = (
+                "verdict PASS (sound + coherent) — TOKEN ISSUED; trust_tier='needs_review'. "
+                f"FIDELITY (advisory) form issues: {miss}. {notes} You MAY embed the token and "
+                "FINAL now, OR refine form and re-verify for certified. " + base_advice)
+        else:
+            out["next_action"] = (
+                "FORM GATE (not optional): geometry PASS but form critic REJECTED — "
+                f"blocky/floating/not recognizable. Issues: {miss}. {notes} "
+                "You MUST refine (contour/integrate parts; prefer single_solid shell for "
+                "hand-held freeform; do NOT only nudge attach offsets) and re-verify. "
+                "Do NOT FINAL yet unless budget nearly exhausted AND assumptions include "
+                "form_needs_review. SUCCESS FINAL requires form_status=pass / auto_final_ok=true. "
+                "A verification_token may still be present for that budget-end path only. "
+                + base_advice)
     elif geom_pass and fidelity_status == "unavailable":
-        out["next_action"] = ("verdict PASS (geometry + coherence) — TOKEN ISSUED (trust_tier="
-                              f"'{trust_tier}'). NOTE: visual fidelity check was UNAVAILABLE, so "
-                              "'looks-like-the-request' is unverified. " + base_advice)
+        out["next_action"] = (
+            "verdict PASS (geometry + coherence) — TOKEN ISSUED (trust_tier="
+            f"'{trust_tier}'). NOTE: visual fidelity check was UNAVAILABLE, so "
+            "'looks-like-the-request' is unverified. Print agent_card; you may FINAL with "
+            "needs_review or re-verify. " + base_advice)
+    elif geom_pass and fidelity_pass:
+        out["next_action"] = (
+            "verdict PASS + form PASS — TOKEN ISSUED, auto_final_ok=true. "
+            "Embed verification_token on THIS exact plan and FINAL. " + base_advice)
     else:
         out["next_action"] = base_advice
 
@@ -530,20 +651,33 @@ def _build_verify_render_impl(plan: dict, declared_bbox: list = None,
     except Exception as e:
         print(f"[geometry_server] joint_reports skipped: {e}", file=sys.stderr)
 
+    token_present = False
     if final_pass:
         secret = os.environ.get(SECRET_ENV_VAR)
-        if secret:
+        # hard policy: withhold token when form rejects (optional escape hatch)
+        mint = True
+        if _form_final_policy() == "hard" and fidelity_reject:
+            mint = False
+        if secret and mint:
             out[TOKEN_FIELD] = make_token(secret, plan)
             out["token"] = out[TOKEN_FIELD]  # A3: alias key — the agent sometimes reads ["token"]
+            token_present = True
             _trace_bvr("bvr_result", tool="build_verify_render", verdict="PASS",
                        token_minted=True, failing_checks=[],
-                       detail={"trust_tier": out.get("trust_tier")})
+                       detail={"trust_tier": out.get("trust_tier"),
+                               "form_status": fidelity_status})
         else:
             _trace_bvr("bvr_result", tool="build_verify_render", verdict="PASS",
-                       token_minted=False, detail={"note": "no SECRET; token not minted"})
+                       token_minted=False,
+                       detail={"note": "no SECRET or hard form gate withheld token",
+                               "form_status": fidelity_status})
     else:
         _trace_bvr("bvr_result", tool="build_verify_render", verdict="FAIL",
                    failing_checks=failing, detail={"stage": "verify"})
+
+    # Truncation-proof card LAST (after token) so agent transcript always sees form gate
+    _attach_agent_card(out, geom_pass=geom_pass, fidelity=fidelity or {},
+                       token_present=token_present)
     return out
 
 
@@ -551,19 +685,15 @@ def _build_verify_render_impl(plan: dict, declared_bbox: list = None,
 def build_verify_render(plan: dict, declared_bbox: list = None,
                         expected_components: int = None, render: bool = True,
                         render_format: str = None) -> "ToolResult":
-    """Build → verify (geometry + COHERENCE) → render → FIDELITY critique (advisory).
+    """Build → verify (geometry + COHERENCE) → render → form (fidelity) critic.
 
-    Token is minted only when geometrically sound AND coherent:
-      • single_solid: exactly ONE fused connected component
-      • assembly: ≥2 named `part` groups preferred; EACH part is ONE connected body (no floating
-        islands under one part= tag); all parts form ONE contact cluster. A sole part-group is
-        reclassified to single-body component_count (vacuous assembly cannot hide debris).
-    Fidelity GRADES form and sets trust_tier ('certified' only if form not rejected; else
-    'needs_review') — ADVISORY for the token (sound+coherent remains deliverable). Copy
-    verification_token verbatim to FINAL. On FAIL, read next_action + report.checks; if plan has
-    joint meta (_joints), also joint_reports / part_frames. Multi-part layout: prefer attach or
-    host_tools.compile_joints over absolute Euler. Schema is validated first (stage=validate on
-    invalid). declared_bbox/expected_components derived from plan; render_format ignored.
+    Token is minted when geometrically sound AND coherent (salvage preserved).
+    Form critic sets form_status + auto_final_ok (see agent_card, always last in the response):
+      • auto_final_ok=true  → SUCCESS path: embed verification_token and FINAL
+      • auto_final_ok=false → FORM_GATE: refine (default FORGECAD_FORM_FINAL_POLICY=refine_first);
+        do not FINAL yet except budget-end with form_needs_review assumption
+    Always print agent_card after build_verify (never print only verdict). On geom FAIL, read
+    next_action + report.checks. Multi-part: prefer attach / compile_joints over absolute Euler.
     """
     return ToolResult(**_build_verify_render_impl(plan, declared_bbox, expected_components, render, render_format))
 
