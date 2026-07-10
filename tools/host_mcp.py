@@ -48,6 +48,7 @@ _SKILLS = {
     "freeform": ROOT / "skills" / "freeform.md",
     "assembly": ROOT / "skills" / "assembly.md",
     "patterns": ROOT / "skills" / "patterns.md",
+    "joints": ROOT / "skills" / "joints.md",
     "verify": ROOT / "meshlib_kb_pack" / "skills" / "meshlib_verify.md",
 }
 
@@ -139,6 +140,89 @@ def validate_plan(plan: dict) -> "ToolResult":
 
 
 # --- primitive library tool (host-side copy so the RLM can browse it via MCP) ---
+@mcp.tool()
+def validate_joints(parts: dict = None, joints: list = None, nodes: dict = None) -> "ToolResult":
+    """Validate a joint graph (no CAD). Call before compile_joints.
+
+    Joint types (general, any product — not object-specific):
+      flush     — face mate (a onto b); host → attach
+      member    — solid between two nodes; host → swept_circle (NO Euler)
+      coaxial   — parts share axis through a point; host places them
+      point     — part centers meet at a point
+      insertion — allow controlled volume overlap between a pair
+
+    Returns {ok, errors, warnings, normalized_joints, part_names, node_names}.
+    """
+    import sys as _sys
+    if str(ROOT) not in _sys.path:
+        _sys.path.insert(0, str(ROOT))
+    from schemas.joints import validate_joint_graph
+    try:
+        r = validate_joint_graph(parts or {}, joints or [], nodes or {})
+        return ToolResult(**r)
+    except Exception as e:
+        return ToolResult(**{"ok": False, "errors": [str(e)], "warnings": []})
+
+
+@mcp.tool()
+def compile_member(from_pt: list, to_pt: list, radius: float, name: str = "member",
+                   part: str = None, operation: str = "new") -> "ToolResult":
+    """Deterministically build ONE tube/rod step between two points (host owns orientation).
+
+    Prefer this over hand-computing cylinder rotation (the incomplete-atan2 failure class).
+    Returns {ok, step} where step is a GeometryPlan primitives_sequence entry (swept_circle).
+    """
+    import sys as _sys
+    if str(ROOT) not in _sys.path:
+        _sys.path.insert(0, str(ROOT))
+    from cad_kernel.joint_compile import compile_member as _cm
+    try:
+        step = _cm(from_pt, to_pt, float(radius), name=name, part=part, operation=operation)
+        return ToolResult(**{"ok": True, "step": step})
+    except Exception as e:
+        return ToolResult(**{"ok": False, "error": str(e), "step": None})
+
+
+@mcp.tool()
+def compile_joints(parts: dict = None, joints: list = None, nodes: dict = None,
+                   assembly_kind: str = "assembly", title: str = "Joint-compiled design",
+                   assumptions: list = None, overall_dimensions: dict = None) -> "ToolResult":
+    """Compile a joint graph into a full GeometryPlan (host-deterministic placement).
+
+    This is the layout capability for multi-part designs (chairs, bikes, cars, flanges,
+    mugs-with-handles, gearboxes, …): you name joints in plain structure; the host expands
+    them to primitives_sequence with correct poses. Then call build_verify_render on the plan.
+
+    Args:
+      parts: {name: {primitive_type, parameters, local_axis?, part?, rationale?}}
+      nodes: {name: [x,y,z]} construction points
+      joints: list of joint dicts (see validate_joints for types)
+      assembly_kind: default 'assembly' (preferred for multi-part; avoids fragile booleans)
+      title / assumptions / overall_dimensions: optional plan headers
+
+    Returns {ok, plan, joint_map, insertion_pairs, warnings, errors}.
+    On ok=True, plan is ready for geometry_kernel.build_verify_render; failures return
+    joint_reports keyed by joint name when the plan carried _joints metadata.
+    """
+    import sys as _sys
+    if str(ROOT) not in _sys.path:
+        _sys.path.insert(0, str(ROOT))
+    from cad_kernel.joint_compile import compile_joints as _cj
+    try:
+        r = _cj(
+            parts=parts or {},
+            joints=joints or [],
+            nodes=nodes or {},
+            assembly_kind=assembly_kind or "assembly",
+            title=title or "Joint-compiled design",
+            assumptions=assumptions,
+            overall_dimensions=overall_dimensions,
+        )
+        return ToolResult(**r)
+    except Exception as e:
+        return ToolResult(**{"ok": False, "errors": [str(e)], "warnings": [], "plan": None})
+
+
 @mcp.tool()
 def merge_subplans(parts: list, connections: list = None,
                    assembly_kind: str = "single_solid", title: str = None) -> dict:

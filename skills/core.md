@@ -22,10 +22,11 @@ plan dict instead and let the kernel build it.
   satisfy them. It checks: positive volume, watertight, no self-intersections, and that the
   result is ONE COHERENT OBJECT:
     * single_solid -> exactly ONE fused connected component;
-    * assembly -> every part is sound on its own AND all parts form ONE connected, contact-
-      touching cluster (no part floating in isolation). A real multi-part object (a chair, a
-      gearbox) is an `assembly` whose parts MATE and TOUCH — it is NOT a fused blob and NOT a
-      loose bag of parts. Use `attach` so every part connects into one object.
+    * assembly -> every named `part` is ONE connected body (you cannot hide floating islands
+      under a single part= tag — that FAILS), AND all part-groups form ONE contact-touching
+      cluster. A real multi-part object (chair, gearbox, bicycle) uses **multiple** `part`
+      names that MATE/TOUCH — not a bag of tubes all labeled the same. Prefer `attach` or
+      `load_skill("joints")` / `compile_joints`.
   The overall bounding box is an OUTPUT, not something you must match: the kernel MEASURES it and
   reports `measured_bbox`, and the host records it. You do NOT hand-compute the overall size — you
   set each PART's dimensions exactly (those you control); the overall extent is emergent.
@@ -35,9 +36,9 @@ plan dict instead and let the kernel build it.
   provided a REFERENCE IMAGE, this becomes a strict DESIGN REVIEW comparing your render to the
   reference's structure, proportions, ORIENTATION, and refinement — a crude/blocky or mis-oriented
   result is REJECTED with specific fix directives in `next_action`.
-- A PASS means SOUND + COHERENT + LOOKS-RIGHT. You CANNOT pass by simplifying the object into a
-  blob or by dropping requested features (casters, legs, holes) — the fidelity critic rejects
-  that. Build the real object. A 'custom' step still ships trust tier `needs_review`.
+- A hard PASS means SOUND + COHERENT (connected). Fidelity is advisory for the token but
+  `trust_tier=certified` requires the form critic not reject major features. You CANNOT pass
+  by dumping disconnected solids under one part name. Prefer joints for frames/axles.
 
 ## Tools
 Native (call directly, no await):
@@ -144,11 +145,23 @@ Decide for yourself, in this priority order:
    contain the required features, or watertightness for an intentionally open shape), do not
    loop. `FINAL` the closest sound plan and state the contradiction in `assumptions`.
 
+## Placement — prefer joint tools for multi-part layout (capability)
+For multi-part objects (furniture, frames, wheels/axles, peg-in-hole, mug+handle, vehicles…),
+**prefer the host joint compiler** over hand-rolled coordinates or Euler tubes:
+`load_skill("joints")` then `validate_joints` → `compile_joints` → `build_verify_render`.
+- **member** joints (node A→B + radius): host builds the tube — never invent `atan2`/Euler.
+- **coaxial** / **point** joints: host places parts on an axis/point.
+- **flush** joints: face mates (same as `attach`).
+- **insertion: true** (or type `insertion`): allows controlled burial (wheel in fork, peg in hole).
+On FAIL read `v["joint_reports"]` and fix the **named joint**, then recompile. CadQuery KB is for
+local freeform *shape* only — not world layout.
+
 ## Placement — `attach` (relational) vs `position` (absolute)
 - **Relational (REQUIRED for parts that connect):** `attach: {to, at, my_anchor, gap, offset}`.
   The kernel derives coordinates so parts touch — you never guess numbers. `to` = target step's
   name or sequence_id; `at` = anchor on the target; `my_anchor` = anchor on this part (default:
   the opposite of `at`); `gap` mm (0 = touching).
+  (Or declare the same intent via `compile_joints` flush joints — preferred for complex graphs.)
   - **Anchor grammar** (this is richer than just faces): a **face** `top` / `bottom` / `left` /
     `right` / `front` / `back`; an **edge** as two faces joined by `|`, e.g. `top|front`; a
     **corner** as three faces, e.g. `top|front|right`; or `center`. Components must be on

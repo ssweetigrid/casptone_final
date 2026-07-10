@@ -276,20 +276,60 @@ def snap_assembly_to_contact(part_solid_map, group_targets, eps: float = None, p
     return part_solid_map, [{"part": k, **v} for k, v in snapped.items()]
 
 
-def verify_assembly_coherence(part_solids: dict, eps: float = None) -> dict:
+def _insertion_pair_set(plan: dict = None) -> set:
+    """Part pairs that declared controlled insertion (joint-compiled or explicit metadata).
+
+    General capability: peg-in-hole, wheel-in-fork, telescoping tubes, embedded spines — any
+    multi-part design where partial volume overlap is intentional. Object-agnostic.
+    """
+    pairs = set()
+    if not plan:
+        return pairs
+    try:
+        from joint_compile import insertion_pairs_from_plan
+        for a, b in insertion_pairs_from_plan(plan):
+            pairs.add((a, b))
+            pairs.add((b, a))
+    except Exception:
+        try:
+            from cad_kernel.joint_compile import insertion_pairs_from_plan
+            for a, b in insertion_pairs_from_plan(plan):
+                pairs.add((a, b))
+                pairs.add((b, a))
+        except Exception:
+            pass
+    # also allow plan-level explicit list
+    for p in (plan.get("insertion_pairs") or []):
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            pairs.add((str(p[0]), str(p[1])))
+            pairs.add((str(p[1]), str(p[0])))
+    return pairs
+
+
+def verify_assembly_coherence(part_solids: dict, eps: float = None, plan: dict = None) -> dict:
     """Verify an assembly is ONE coherent object: every part individually sound AND the
     parts form a single connected, contact-touching cluster (not a fused blob, not a loose
     bag of parts). `part_solids` maps part name -> CadQuery workplane.
 
     Returns the per-part soundness result + the contact-graph connectivity, including which
-    part(s) are isolated and their nearest gap (for actionable, geometry-aware feedback)."""
+    part(s) are isolated and their nearest gap (for actionable, geometry-aware feedback).
+
+    When `plan` carries joint-compile insertion pairs, mid-range burial between those pairs
+    is allowed (still counts as contact-connected) — fixes wheel-in-fork / peg-in-hole class
+    failures seen across bike, car, mug-handle, and laptop-stand logs without hardcoding products.
+    """
     eps = CONTACT_EPS if eps is None else eps
     names = list(part_solids.keys())
     meshes = {n: cq_to_meshlib(wp) for n, wp in part_solids.items()}
+    insertion_ok = _insertion_pair_set(plan)
 
     # (a) per-part soundness — inter-part overlap is EXPECTED (that is what makes parts
     #     touch), so soundness is checked PER PART, never on the combined mesh.
+    # L1 fix (forgecad-ui-1783682960): a "part" that is actually N disconnected islands
+    # (bag-of-solids under one part= tag) is NOT sound. The bike FINAL had 18 components
+    # under part="bicycle" and still PASSed because coherence only saw 1 part-group.
     unsound = []
+    multi_component_parts = []
     for n in names:
         meas = measure(meshes[n])
         reasons = []
@@ -299,6 +339,13 @@ def verify_assembly_coherence(part_solids: dict, eps: float = None) -> dict:
             reasons.append("not watertight")
         if meas["self_intersections"] > 0:
             reasons.append(f"{meas['self_intersections']} self-intersecting triangle(s)")
+        ncomp = int(meas.get("components") or 0)
+        if ncomp > 1:
+            reasons.append(
+                f"{ncomp} disconnected solid islands inside this part (expected 1 fused body). "
+                f"Either fuse them with overlapping joins, or split into separate `part` tags "
+                f"connected by `attach` / compile_joints — do not dump floating pieces under one name")
+            multi_component_parts.append({"part": n, "components": ncomp})
         if reasons:
             unsound.append({"part": n, "issues": ", ".join(reasons)})
 
@@ -365,13 +412,26 @@ def verify_assembly_coherence(part_solids: dict, eps: float = None) -> dict:
                         "note": f"'{small}' is largely inside '{big}' — treated as an intended "
                                 f"insertion/containment (allowed)."})
                 elif c > OVERLAP_MINOR_FRAC:
-                    interpenetrations.append({
-                        "partA": big, "partB": small,
-                        "overlap_mm3": round(vint, 2), "overlap_fraction": round(c, 3),
-                        "hint": f"'{small}' is buried {round(c * 100)}% into '{big}'. Pull "
-                                f"'{small}' back so the surfaces meet FLUSH (reduce the "
-                                f"offset/overlap), or mate it with `attach` face-anchors "
-                                f"(at/my_anchor) so the host lands it flush — do not bury it."})
+                    if (a, b) in insertion_ok or (b, a) in insertion_ok:
+                        # Declared insertion joint: mid-range burial is intentional (wheel in fork,
+                        # peg in hole, handle into body). Count as contact; do NOT fail mating gate.
+                        insertions.append({
+                            "inner": small, "outer": big,
+                            "overlap_mm3": round(vint, 2), "containment": round(c, 3),
+                            "note": f"'{small}' overlaps '{big}' ({round(c * 100)}% of smaller) — "
+                                    f"ALLOWED by declared insertion joint. Do not pull to flush; "
+                                    f"fix axis/node alignment if the form is wrong."})
+                    else:
+                        interpenetrations.append({
+                            "partA": big, "partB": small,
+                            "overlap_mm3": round(vint, 2), "overlap_fraction": round(c, 3),
+                            "hint": f"'{small}' is buried {round(c * 100)}% into '{big}'. Pull "
+                                    f"'{small}' back so the surfaces meet FLUSH (reduce the "
+                                    f"offset/overlap), or mate it with `attach` face-anchors "
+                                    f"(at/my_anchor) so the host lands it flush — do not bury it. "
+                                    f"If this overlap is intentional (peg-in-hole, wheel-in-fork), "
+                                    f"declare an insertion joint via compile_joints "
+                                    f"(type:'insertion' or coaxial/point with insertion:true)."})
                 # else: c <= OVERLAP_MINOR_FRAC -> a small joint/convergence overlap (allowed).
 
     clusters = {}
@@ -402,12 +462,18 @@ def verify_assembly_coherence(part_solids: dict, eps: float = None) -> dict:
                 isolated.append({"part": n, "nearest_in_main_body": best_nb,
                                  "gap_mm": gap, "hint": hint})
 
+    # Vacuous assembly: a single part-group can never prove multi-body layout. Contact graph
+    # of size 1 is always "connected". Callers reclassify such plans to single_solid checks.
+    vacuous = len(names) <= 1
+
     return {
         "part_count": len(names),
         "parts": names,
         "all_parts_sound": len(unsound) == 0,
         "unsound_parts": unsound,
-        "contact_connected": connected,
+        "multi_component_parts": multi_component_parts,
+        "contact_connected": connected and not vacuous,
+        "vacuous_assembly": vacuous,
         "num_clusters": len(cluster_list),
         "main_body": main_body,
         "isolated_parts": isolated,
@@ -440,27 +506,49 @@ def verify_solid(solid, declared_bbox=None, expected_components: int = 1,
     def add(name, passed, detail):
         checks.append({"name": name, "passed": bool(passed), "detail": detail})
 
-    is_assembly = (plan or {}).get("assembly_kind") == "assembly" and part_solids
+    # Assembly mode only when we have part_solids AND more than one part group.
+    # L1: assembly_kind=assembly with a single part tag (e.g. every step part="bicycle") made
+    # coherence vacuous — contact graph of one node always "connected" while the mesh hid N islands.
+    # Reclassify that case to single_solid connectivity checks (component_count / watertight).
+    n_part_groups = len(part_solids) if part_solids else 0
+    wants_assembly = (plan or {}).get("assembly_kind") == "assembly" and part_solids
+    vacuous_bag = wants_assembly and n_part_groups <= 1
+    is_assembly = wants_assembly and not vacuous_bag
 
     add("positive_volume", meas["volume"] > 0, f"volume = {meas['volume']} mm^3")
 
     coherence = None
+    if vacuous_bag:
+        # Reclassify: run single_solid body checks so islands cannot hide. Surface why.
+        add("assembly_structure", meas["components"] == 1,
+            f"assembly_kind='assembly' with only {n_part_groups} part group(s) — multi-part "
+            f"coherence is vacuous. Host reclassified to single-body checks: "
+            f"{meas['components']} connected component(s) (need 1). "
+            f"Fix: give each rigid piece its own `part` + attach/compile_joints, or fuse to "
+            f"one solid under assembly_kind='single_solid'.")
+        # Fall through to the same single_solid battery below via is_assembly=False path.
+        # (We intentionally do not use inter-part mating checks with one group.)
     if is_assembly:
-        coherence = verify_assembly_coherence(part_solids)
+        coherence = verify_assembly_coherence(part_solids, plan=plan)
         if coherence["unsound_parts"]:
             detail = "; ".join(f"{u['part']}: {u['issues']}" for u in coherence["unsound_parts"])
             detail += _construction_hint(plan, [u["part"] for u in coherence["unsound_parts"]])
         else:
-            detail = f"all {coherence['part_count']} part(s) individually sound"
+            detail = f"all {coherence['part_count']} part(s) individually sound (each one connected body)"
         add("parts_sound", coherence["all_parts_sound"], detail)
-        if coherence["contact_connected"]:
+        if coherence.get("vacuous_assembly"):
+            # belt-and-suspenders (should not hit when is_assembly True)
+            add("assembly_coherent", False,
+                "vacuous assembly (≤1 part group) — reclassify to multi-part or single_solid")
+        elif coherence["contact_connected"]:
             cdetail = (f"all {coherence['part_count']} part(s) form ONE connected object "
                        f"(touch within {coherence['eps_mm']}mm)")
+            add("assembly_coherent", True, cdetail)
         else:
             iso = "; ".join(d["hint"] for d in coherence["isolated_parts"])
             cdetail = (f"{coherence['num_clusters']} disconnected cluster(s); NOT one object "
                        f"(main body = {coherence.get('main_body')}). Fix: {iso}")
-        add("assembly_coherent", coherence["contact_connected"], cdetail)
+            add("assembly_coherent", False, cdetail)
         # Mating gate: parts may TOUCH (flush) or be INSERTED (small part inside a larger one), but
         # must not be partially BURIED in each other ("dug inside"). Insertions are carved out so
         # telescoping/peg-in-hole/embedded-spine designs still pass.
@@ -476,14 +564,18 @@ def verify_solid(solid, declared_bbox=None, expected_components: int = 1,
             idetail = ("no two parts interpenetrate (contacts are flush"
                        + (f"; {len(ins)} intended insertion(s) allowed" if ins else "") + ")")
         add("no_interpenetration", len(inter) == 0, idetail)
-    else:
+    if not is_assembly:
+        # single_solid OR vacuous one-part "assembly" bag reclassified here
+        if vacuous_bag:
+            expected_components = 1
         wt_detail = "closed mesh (no boundary holes)" if meas["watertight"] else "OPEN mesh — boundary holes present"
         if not meas["watertight"]:
             wt_detail += _construction_hint(plan, None)
         add("watertight", meas["watertight"], wt_detail)
         comp_ok = meas["components"] == expected_components
         add("component_count", comp_ok,
-            f"{meas['components']} connected component(s), expected exactly {expected_components}")
+            f"{meas['components']} connected component(s), expected exactly {expected_components}"
+            + (" (vacuous assembly reclassified to single-body rule)" if vacuous_bag else ""))
         no_self_int = meas["self_intersections"] == 0
         si_detail = f"{meas['self_intersections']} self-colliding triangle(s)"
         if not no_self_int:

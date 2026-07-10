@@ -42,6 +42,8 @@ REFS = ROOT / "refs"; REFS.mkdir(exist_ok=True)
 LOGS = ROOT / "logs"
 RENDERS = ROOT / "renders"
 EXPORTS = ROOT / "exports"
+STATIC = ROOT / "ui" / "static"
+STATIC.mkdir(parents=True, exist_ok=True)
 
 print("Starting ForgeCAD UI server, loading 3D kernels (this may take a few seconds)...", flush=True)
 import orchestrator  # noqa: E402
@@ -136,16 +138,58 @@ def _build_table(steps):
     return rows
 
 
-def _recent_renders(since_ts, limit=6):
+def _recent_renders(since_ts, limit=12):
+    """Recent renders for the live strip. Gallery uses _all_run_renders (no hard cap)."""
     try:
         # rglob: renders now live in per-run subfolders (renders/<run_label>/...); this also still
         # matches any legacy top-level PNGs (backward-compat).
         cands = [p for p in list(RENDERS.rglob("solid-*.png")) + list(RENDERS.rglob("output_*.png"))
+                 + list(RENDERS.rglob("besteffort_*.png"))
                  if p.stat().st_mtime >= (since_ts - 2)]
         cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        if limit is None or limit <= 0:
+            return cands
         return cands[:limit]
     except Exception:
         return []
+
+
+def _all_run_renders(run_label: str = None, since_ts: float = None):
+    """All PNGs for a run folder (or since timestamp). No artificial cap."""
+    try:
+        if run_label:
+            # accept forgecad-ui-… or bare name
+            label = run_label.strip().strip("/")
+            folder = RENDERS / label
+            if folder.is_dir():
+                cands = sorted(folder.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+                return cands
+        if since_ts:
+            return _recent_renders(since_ts, limit=None)
+        # all run folders newest first (flat list, capped for safety on global gallery)
+        cands = sorted(RENDERS.rglob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+        return cands[:500]
+    except Exception:
+        return []
+
+
+def _http_reachable(url: str, timeout: float = 0.35) -> bool:
+    """Cheap HTTP GET probe (for Temporal Web UI). Fail-open → False."""
+    try:
+        import urllib.request
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= getattr(resp, "status", 200) < 500
+    except Exception:
+        return False
+
+
+def _tcp_reachable(host: str, port: int, timeout: float = 0.25) -> bool:
+    try:
+        with socket.create_connection((host or "localhost", int(port)), timeout=timeout):
+            return True
+    except Exception:
+        return False
 
 
 def _render_url(path) -> str:
@@ -231,15 +275,23 @@ def _info(tip: str) -> str:
     return f'<span class="info" tabindex="0" data-tip="{html.escape(tip)}">i</span>'
 
 
-def _temporal_reachable() -> bool:
-    """Fast, fail-open TCP probe of the Temporal server (default localhost:7233). Never hangs."""
+def _temporal_grpc_addr():
     addr = os.environ.get("TEMPORAL_ADDRESS", "localhost:7233")
-    try:
-        host, _, port = addr.partition(":")
-        with socket.create_connection((host or "localhost", int(port or "7233")), timeout=0.25):
-            return True
-    except Exception:
-        return False
+    host, _, port = addr.partition(":")
+    return host or "localhost", int(port or "7233"), addr
+
+
+def _temporal_ui_url() -> str:
+    """ForgeCAD CLI `start-dev` Web UI (default :8233). Override with TEMPORAL_UI_URL."""
+    return os.environ.get("TEMPORAL_UI_URL", "http://localhost:8233").rstrip("/")
+
+
+def _temporal_reachable() -> bool:
+    """Fast, fail-open TCP probe of the Temporal gRPC server. Never hangs.
+    NOTE: gRPC up alone does NOT mean ForgeCAD's Web UI is up (foreign Docker Temporal
+    may own :7233 while :8233 is dead). Prefer _temporal_status() for UI badges."""
+    host, port, _ = _temporal_grpc_addr()
+    return _tcp_reachable(host, port)
 
 
 # ---- Temporal lifecycle MANAGED BY THE UI (no manual commands) ---------------------------------
@@ -262,13 +314,39 @@ def _server_proc_alive() -> bool:
 
 
 def _temporal_status() -> dict:
-    return {"cli": _temporal_cli_installed(), "sdk": _temporal_available(),
-            "server_reachable": _temporal_reachable(), "worker_alive": _worker_alive()}
+    """Multi-signal Temporal health. Prevents false 'Running' when only foreign gRPC is up."""
+    host, port, addr = _temporal_grpc_addr()
+    ui_url = _temporal_ui_url()
+    grpc = _tcp_reachable(host, port)
+    web = _http_reachable(ui_url)
+    owned = _server_proc_alive()
+    worker = _worker_alive()
+    # Foreign stack: something answers gRPC but we didn't start it and Web UI (8233) is dead.
+    foreign = bool(grpc and not owned and not web)
+    if grpc and worker and web:
+        health = "healthy"
+    elif grpc or worker or web or owned:
+        health = "partial"
+    else:
+        health = "off"
+    return {
+        "cli": _temporal_cli_installed(),
+        "sdk": _temporal_available(),
+        "server_reachable": grpc,           # back-compat key
+        "grpc_reachable": grpc,
+        "web_ui_reachable": web,
+        "web_ui_url": ui_url,
+        "grpc_addr": addr,
+        "worker_alive": worker,
+        "owned_by_ui": owned,
+        "foreign_grpc": foreign,
+        "health": health,
+    }
 
 
 def _start_temporal_stack():
     """Bring up the dev server + worker as managed subprocesses. Returns (ok, message). Robust:
-    never double-starts; surfaces clear guidance if the CLI/SDK are missing."""
+    never double-starts; surfaces clear guidance if the CLI/SDK are missing or port is stolen."""
     with _TLOCK:
         if not _temporal_cli_installed():
             return (False, "Temporal CLI not installed. Install it (separate from the pip SDK): "
@@ -277,17 +355,42 @@ def _start_temporal_stack():
             return (False, "temporalio SDK missing — `pip install -r temporal_harness/requirements.txt`.")
         try:
             LOGS.mkdir(exist_ok=True)
+            st = _temporal_status()
+            host, port, addr = _temporal_grpc_addr()
+            ui_port = 8233
+            try:
+                from urllib.parse import urlparse
+                ui_port = urlparse(_temporal_ui_url()).port or 8233
+            except Exception:
+                pass
+
+            # Port conflict: gRPC already up but not our process and Web UI missing → foreign Temporal
+            if st["grpc_reachable"] and not st["owned_by_ui"] and not st["web_ui_reachable"]:
+                return (False,
+                        f"Port {port} already has a Temporal gRPC server that is NOT ForgeCAD's "
+                        f"(often another project's Docker Temporal). ForgeCAD Web UI at "
+                        f"{_temporal_ui_url()} is down. Stop the other stack "
+                        f"(e.g. `docker stop gah-temporal gah-temporal-ui gah-temporal-db`) "
+                        f"or set TEMPORAL_ADDRESS / use free ports, then click Start again. "
+                        f"See logs/temporal_server.log.")
+
             # server
-            if not _temporal_reachable() and not _server_proc_alive():
-                slog = open(LOGS / "temporal_server.log", "ab")
-                _TPROCS["server"] = subprocess.Popen(
-                    ["temporal", "server", "start-dev"], cwd=str(ROOT), stdout=slog, stderr=slog)
-                for _ in range(24):           # up to ~12s
-                    if _temporal_reachable():
-                        break
-                    time.sleep(0.5)
-                if not _temporal_reachable():
-                    return (False, "Temporal server did not come up — see logs/temporal_server.log.")
+            if not st["web_ui_reachable"] and not _server_proc_alive():
+                # If nothing on gRPC either, start clean start-dev
+                if not st["grpc_reachable"]:
+                    slog = open(LOGS / "temporal_server.log", "ab")
+                    cmd = ["temporal", "server", "start-dev",
+                           "--port", str(port), "--ui-port", str(ui_port)]
+                    _TPROCS["server"] = subprocess.Popen(
+                        cmd, cwd=str(ROOT), stdout=slog, stderr=slog)
+                    for _ in range(30):           # up to ~15s
+                        if _http_reachable(_temporal_ui_url()) or _tcp_reachable(host, port):
+                            break
+                        time.sleep(0.5)
+                    if not _tcp_reachable(host, port):
+                        return (False, "Temporal server did not come up — see logs/temporal_server.log.")
+                # gRPC already ours from a previous session — just ensure worker
+
             # worker
             if not _worker_alive():
                 wlog = open(LOGS / "temporal_worker.log", "ab")
@@ -298,7 +401,15 @@ def _start_temporal_stack():
                 time.sleep(2.0)
                 if _TPROCS["worker"].poll() is not None:
                     return (False, "Worker exited immediately — see logs/temporal_worker.log.")
-            return (True, "Temporal is up (server + worker).")
+
+            st2 = _temporal_status()
+            if st2["health"] == "healthy":
+                return (True, f"Temporal is healthy (gRPC {addr}, Web UI {st2['web_ui_url']}, worker up).")
+            if st2["grpc_reachable"] and st2["worker_alive"] and not st2["web_ui_reachable"]:
+                return (True, f"Worker attached to gRPC {addr}, but Web UI {st2['web_ui_url']} is "
+                              f"still unreachable — dashboard link will stay amber. "
+                              f"If this is a foreign Temporal, start ForgeCAD's start-dev on free ports.")
+            return (True, "Temporal worker is up.")
         except Exception as e:
             return (False, f"could not start Temporal: {type(e).__name__}: {e}")
 
@@ -332,91 +443,136 @@ def _tail(path, n=40):
     return ""
 
 
-_NAV_ITEMS = [
-    ("/", "New run", "Start a fresh design: prompt -> clarify -> run."),
-    ("/runs", "Runs", "Browse every past run and open its full inner-loop detail (plans, CadQuery "
-                      "code, build/verify verdicts, renders)."),
-    ("/analytics", "Analytics", "Aggregate dashboard: accepted vs best-effort, top failing checks, "
-                                "trend over time."),
-    ("/temporal", "Temporal", "Start/stop the durable Temporal server + worker right here — no "
-                              "terminal commands."),
-    ("http://localhost:8233", "Temporal Dashboard \u2197", "Opens Temporal's own Web UI "
-        "(localhost:8233) to inspect the durable workflow timeline."),
-]
-
-
 def _nav() -> str:
-    """Sticky top navigation on every page: New run / Runs / Analytics / Temporal (control) /
-    Temporal Dashboard — each with an (i) tooltip — plus a live Temporal status badge."""
-    items = []
-    for href, label, tip in _NAV_ITEMS:
-        ext = ' target="_blank" rel="noopener"' if href.startswith("http") else ""
-        items.append(f'<a class="btn" href="{href}"{ext}>{label}</a>{_info(tip)}')
-    if _temporal_reachable():
-        badge = '<span class="badge on">Temporal: on</span>'
+    """Sticky top navigation + honest Temporal chip (healthy / partial / off)."""
+    st = _temporal_status()
+    ui_url = st.get("web_ui_url") or _temporal_ui_url()
+    # Dashboard: only open UI if reachable; otherwise send user to /temporal diagnostics
+    if st.get("web_ui_reachable"):
+        dash_href, dash_ext = ui_url, ' target="_blank" rel="noopener"'
+        dash_tip = f"Opens Temporal Web UI ({ui_url})."
+    else:
+        dash_href, dash_ext = "/temporal", ""
+        dash_tip = ("Temporal Web UI is not reachable. Open Temporal control for diagnostics "
+                    "(often port 7233 is a foreign Docker Temporal while :8233 is down).")
+
+    items = [
+        ("/", "New run", "Start a fresh design: prompt → clarify → run."),
+        ("/runs", "Runs", "Browse every past run: plans, code, verdicts, renders."),
+        ("/gallery", "Gallery", "All multi-view renders from recent runs."),
+        ("/analytics", "Analytics", "Accepted vs best-effort, top failing checks."),
+        ("/temporal", "Temporal", "Start/stop durable Temporal server + worker."),
+        (dash_href, "Dashboard ↗", dash_tip),
+    ]
+    links = []
+    for href, label, tip in items:
+        ext = dash_ext if href == dash_href and href.startswith("http") else (
+            ' target="_blank" rel="noopener"' if href.startswith("http") else "")
+        links.append(f'<a class="btn" href="{html.escape(href)}"{ext}>{html.escape(label)}</a>'
+                     f'{_info(tip)}')
+
+    health = st.get("health") or "off"
+    if health == "healthy":
+        badge = (f'<span class="badge on">Temporal: healthy</span>'
+                 f'{_info("gRPC + Web UI + worker are up.")}')
+    elif health == "partial":
+        reason = []
+        if st.get("foreign_grpc"):
+            reason.append("foreign gRPC on " + str(st.get("grpc_addr")))
+        if st.get("grpc_reachable") and not st.get("web_ui_reachable"):
+            reason.append("Web UI down")
+        if not st.get("worker_alive"):
+            reason.append("worker stopped")
+        tip = "; ".join(reason) or "partial"
+        badge = (f'<span class="badge warn">Temporal: partial</span>'
+                 f'{_info(tip + ". Open Temporal control for details.")}')
     else:
         badge = ('<span class="badge off">Temporal: off</span>'
-                 + _info("Temporal is not running. Click the Temporal button to start it in one "
-                         "click (needs the `temporal` CLI installed). Until then, runs use direct mode."))
-    return '<div class="nav">' + "".join(items) + '<span class="spacer"></span>' + badge + '</div>'
+                 + _info("Start Temporal from the Temporal page, or run in direct mode."))
+
+    brand = ('<a class="nav-brand" href="/">'
+             '<span class="nav-logo">FC</span>'
+             '<span class="nav-title">ForgeCAD<span>precision CAD agent</span></span></a>')
+    return ('<div class="nav">' + brand
+            + '<div class="nav-links">' + "".join(links) + '</div>'
+            + '<span class="spacer"></span>' + badge + '</div>')
 
 
-def _page(body: str) -> bytes:
-    return (f"""<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>ForgeCAD</title>
-<style>
- *{{box-sizing:border-box}}
- body{{font-family:system-ui,Arial,sans-serif;max-width:1000px;width:100%;margin:0 auto;
-   padding:0 16px 40px;color:#1a1a1a}}
- h1{{font-size:20px}} h2{{font-size:15px;margin-top:22px}} label{{display:block;margin:12px 0 4px;font-weight:600}}
- textarea,input[type=text]{{width:100%;padding:8px;font-size:14px}} textarea{{height:70px}}
- button{{margin-top:16px;padding:10px 18px;font-size:14px;cursor:pointer}}
- .q{{background:#f4f4f4;padding:10px;border-radius:6px;margin:10px 0}}
- .note{{color:#666;font-size:13px}} .ok{{color:#137333}} .err{{color:#b00020;white-space:pre-wrap}}
- .banner{{padding:8px 12px;border-radius:6px;margin:8px 0;font-size:13px}}
- .banner.t{{background:#e8f0fe;color:#1a3e8c}} .banner.d{{background:#f4f4f4;color:#444}}
- code{{background:#eee;padding:1px 4px}}
- .tablewrap{{overflow-x:auto;-webkit-overflow-scrolling:touch}}
- table{{border-collapse:collapse;width:100%;font-size:13px}}
- td,th{{border:1px solid #ddd;padding:4px 8px;text-align:left}} th{{background:#f4f4f4}}
- .box{{background:#0e0e0e;color:#d6d6d6;padding:10px;border-radius:6px;max-height:340px;overflow:auto;
-   font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-word}}
- details{{margin:4px 0}} summary{{cursor:pointer;font-size:13px}}
- img{{max-width:100%}} .imgs img{{max-width:300px;border:1px solid #ccc;margin:6px;border-radius:4px;vertical-align:top}}
- pre{{background:#f7f7f7;border:1px solid #e3e3e3;padding:10px;border-radius:6px;max-height:360px;overflow:auto;
-   font-size:12px;white-space:pre-wrap;word-break:break-word}}
- .nav{{position:sticky;top:0;background:#fff;display:flex;flex-wrap:wrap;gap:8px;align-items:center;
-   padding:10px 0;border-bottom:1px solid #eee;margin-bottom:14px;z-index:30}}
- .nav a.btn{{text-decoration:none;background:#f0f0f0;color:#222;padding:6px 12px;border-radius:6px;
-   font-size:13px;border:1px solid #ddd}}
- .nav a.btn:hover{{background:#e4e4e4}}
- .badge{{font-size:12px;padding:3px 9px;border-radius:999px}}
- .badge.on{{background:#e6f4ea;color:#137333}} .badge.off{{background:#eee;color:#777}}
- .spacer{{flex:1}}
- .info{{display:inline-block;width:15px;height:15px;line-height:15px;text-align:center;border-radius:50%;
-   background:#888;color:#fff;font-size:11px;font-style:normal;font-weight:700;cursor:help;position:relative}}
- .info:hover::after,.info:focus::after{{content:attr(data-tip);position:absolute;left:18px;top:-4px;
-   width:260px;max-width:70vw;background:#111;color:#eee;padding:8px;border-radius:6px;font-size:12px;
-   font-weight:400;z-index:40;white-space:normal;box-shadow:0 2px 8px rgba(0,0,0,.3)}}
- @media(max-width:600px){{ .imgs img{{max-width:100%}} }}
-</style></head><body>{_nav()}{body}</body></html>""").encode("utf-8")
+def _page(body: str, *, wide: bool = False, title: str = "ForgeCAD") -> bytes:
+    shell = "shell wide" if wide else "shell"
+    return (f"""<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(title)}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/forgecad.css">
+<script defer src="/static/forgecad.js"></script>
+</head>
+<body>
+{_nav()}
+<div class="{shell}">{body}</div>
+</body></html>""").encode("utf-8")
 
 
 def _home() -> bytes:
-    return _page("""
-<h1>ForgeCAD</h1>
-<p class="note">Local tool (127.0.0.1, no auth). Type a request, optionally upload a reference image,
-then answer a few clarifying questions and run. You'll see the full build, the plans, the CadQuery
-code, and the renders here.</p>
-<form method="POST" action="/clarify" enctype="multipart/form-data">
-  <label>Design prompt """ + _info("Describe the object in plain words. e.g. 'design a centrifugal "
-        "compressor impeller' or 'a 1-litre water bottle with a cap'.") + """</label>
-  <textarea name="prompt" placeholder="e.g. design a centrifugal compressor impeller"></textarea>
-  <label>Reference image (optional) """ + _info("Optional. Upload a photo/sketch of the target; the "
-        "design is reviewed against it. e.g. a photo of an impeller.") + """</label>
-  <input type="file" name="image" accept="image/*">
-  <button type="submit">Get clarifying questions &rarr;</button>
-</form>""")
+    caps = [
+        ("01", "Agent proposes · Host grades",
+         "The RLM authors a GeometryPlan; CadQuery/MeshLib on the host build and verify. "
+         "The model never grades its own work."),
+        ("02", "Joint-centric layout",
+         "Named joints (flush, member, coaxial, insertion) — host owns pose math so tubes and "
+         "axles stop thrashing on guessed Euler angles."),
+        ("03", "Deterministic kernel",
+         "Same plan → same solid. Primitives, attach mates, patterns, and freeform custom steps "
+         "compile through one trusted builder."),
+        ("04", "Unforgeable token",
+         "A run only completes with a signed verification token minted on a real PASS — "
+         "no hollow FINAL."),
+        ("05", "Multi-view evidence",
+         "Every iteration can render; fidelity is advisory, soundness is hard. Browse the full "
+         "gallery per run."),
+        ("06", "Durable Temporal runs",
+         "Optional workflow durability + full step traces in Runs — survive restarts and inspect "
+         "every tool call."),
+    ]
+    cards = "".join(
+        f'<div class="cap"><div class="cap-icon">{n}</div><h3>{html.escape(t)}</h3>'
+        f'<p>{html.escape(d)}</p></div>'
+        for n, t, d in caps
+    )
+    body = f"""
+<div class="hero">
+  <div>
+    <div class="hero-kicker">Local CAD agent platform</div>
+    <h1>From plain language to verified geometry</h1>
+    <p class="hero-lead">ForgeCAD is a precision workshop: the AI reasons in a sandbox; the host
+    builds, mates, verifies, and attests. Design something — you'll see every plan, verdict,
+    and render as it converges.</p>
+    <div class="card" style="margin-top:18px">
+      <form method="POST" action="/clarify" enctype="multipart/form-data">
+        <label>Design prompt {_info("Describe the object in plain words. e.g. 'design a centrifugal compressor impeller' or 'a bicycle with 26-inch wheels'.")}</label>
+        <textarea name="prompt" placeholder="e.g. design a centrifugal compressor impeller"></textarea>
+        <label>Reference image (optional) {_info("Optional photo/sketch; design is reviewed against it.")}</label>
+        <input type="file" name="image" accept="image/*">
+        <button type="submit">Get clarifying questions →</button>
+      </form>
+      <p class="note" style="margin-top:12px;margin-bottom:0">Binds 127.0.0.1 only · no auth ·
+      <a href="/status">live status</a> · <a href="/runs">past runs</a></p>
+    </div>
+  </div>
+  <div class="hero-visual" aria-hidden="true">
+    <div class="hero-grid"></div>
+    <div class="hero-orb"></div>
+  </div>
+</div>
+<h2 style="margin-top:28px">Platform capabilities</h2>
+<p class="note">What makes ForgeCAD different from “AI writes CAD once and hopes”.</p>
+<div class="caps">{cards}</div>
+"""
+    return _page(body, title="ForgeCAD — New run")
 
 
 def _clarify_page(prompt: str, image_path: str, questions: list) -> bytes:
@@ -496,85 +652,248 @@ def _final_panel(result):
     return "\n".join(parts)
 
 
-def _status_page() -> bytes:
+def _imgs_html(paths, limit=None):
+    if not paths:
+        return "<p class='note'>No renders yet.</p>"
+    use = paths if limit is None else paths[:limit]
+    bits = ['<div class="imgs" data-gallery>']
+    for p in use:
+        rel = _render_url(p)
+        bits.append(f'<img src="/render?path={rel}" alt="{html.escape(p.name)}" '
+                    f'data-name="{html.escape(p.name)}">')
+    bits.append("</div>")
+    return "".join(bits)
+
+
+def _steps_html(steps, max_steps=80):
+    code_steps = [s for s in steps if s["event_type"] in ("execution_result", "code_generated")
+                  and s["step"] not in (0, None) and (s.get("code") or "").strip()]
+    if not code_steps:
+        return "<p class='note'>Waiting for agent steps…</p>"
+    # show latest max_steps but keep stable data-persist ids
+    show = code_steps[-max_steps:]
+    bits = []
+    for s in show:
+        head = next((c for c in s["code"].splitlines()
+                     if c.strip() and not c.strip().startswith("#")), "step")
+        err = s.get("hasError")
+        chip = '<span class="chip err">error</span>' if err else ""
+        depth = s.get("depth")
+        dchip = f'<span class="chip depth">d{html.escape(str(depth))}</span>' if depth else ""
+        sid = f"step-{s.get('step')}-{s.get('event_type')}"
+        bits.append(
+            f'<details data-persist="{html.escape(sid)}">'
+            f'<summary><span>step {html.escape(str(s["step"]))}</span> {chip}{dchip}'
+            f'<span style="opacity:.75;overflow:hidden;text-overflow:ellipsis">'
+            f'{html.escape(head.strip()[:100])}</span></summary>'
+            f'<pre>{html.escape(s["code"][:12000])}</pre>')
+        out_txt = s.get("output")
+        if out_txt:
+            bits.append(f'<div class="note" style="padding:8px 14px 0">tool / kernel response</div>'
+                        f'<pre class="box">{html.escape(str(out_txt)[:16000])}</pre>')
+        bits.append("</details>")
+    return "".join(bits)
+
+
+def _verdicts_html(steps):
+    rows = _build_table(steps)
+    if not rows:
+        return ""
+    body = ['<div class="tablewrap"><table><tr><th>step</th><th>verdict</th>'
+            '<th>failing checks</th><th>token</th></tr>']
+    for step, verdict, failing, tok in rows:
+        cls = "ok" if verdict == "PASS" else "err"
+        body.append(
+            f"<tr><td>{html.escape(str(step))}</td><td class='{cls}'>{verdict}</td>"
+            f"<td>{html.escape(', '.join(failing) or '-')}</td>"
+            f"<td>{'minted' if tok else '-'}</td></tr>")
+    body.append("</table></div>")
+    return "".join(body)
+
+
+def _mode_html(st):
+    if st.get("mode", "").startswith("temporal") and st.get("workflow_id"):
+        wid = html.escape(st["workflow_id"])
+        ui = _temporal_ui_url()
+        # Prefer real Web UI when up
+        ts = _temporal_status()
+        if ts.get("web_ui_reachable"):
+            link = f"{ui}/namespaces/default/workflows/{wid}"
+            return (f"<div class='banner t'>Durable run via <b>Temporal</b> — workflow "
+                    f"<code>{wid}</code> · <a href='{html.escape(link)}' target='_blank' "
+                    f"rel='noopener'>Open in Temporal Web UI ↗</a></div>")
+        return (f"<div class='banner w'>Durable Temporal workflow <code>{wid}</code> — "
+                f"Web UI at {html.escape(ui)} is <b>not reachable</b>. "
+                f"<a href='/temporal'>Temporal diagnostics</a></div>")
+    return f"<div class='banner d'>Run mode: {html.escape(str(st.get('mode', 'direct')))}</div>"
+
+
+def _status_payload() -> dict:
+    """JSON for /api/status — drives live page without full reload."""
     with _LOCK:
         st = dict(_RUN)
         narrative = list(_RUN["log"])[-120:]
         start_ts = _RUN["start_ts"]
-    refresh = "<meta http-equiv='refresh' content='3'>" if st["status"] == "running" else ""
-    body = f"{refresh}<h1>Status: {html.escape(st['status'])}</h1>"
-    body += f"<p class='note'>prompt: {html.escape(str(st.get('prompt')))}</p>"
-
-    # mode banner
-    if st.get("mode", "").startswith("temporal") and st.get("workflow_id"):
-        wid = html.escape(st["workflow_id"])
-        link = f"http://localhost:8233/namespaces/default/workflows/{wid}"
-        body += (f"<div class='banner t'>Durable run via <b>Temporal</b> — workflow <code>{wid}</code> "
-                 f"&middot; <a href='{link}' target='_blank'>Open in Temporal Web UI &nearr;</a></div>")
-    else:
-        body += f"<div class='banner d'>Run mode: {html.escape(str(st.get('mode', 'direct')))}</div>"
-
     steps = _parse_steps(_current_log_file(start_ts)) if start_ts else []
+    imgs = _recent_renders(start_ts, limit=12) if start_ts else []
+    all_imgs = _recent_renders(start_ts, limit=None) if start_ts else []
 
-    # build-verdict table
-    rows = _build_table(steps)
-    if rows:
-        body += "<h2>Build / verify iterations</h2><table><tr><th>step</th><th>verdict</th>" \
-                "<th>failing checks</th><th>token</th></tr>"
-        for step, verdict, failing, tok in rows:
-            cls = "ok" if verdict == "PASS" else "err"
-            body += (f"<tr><td>{html.escape(str(step))}</td><td class='{cls}'>{verdict}</td>"
-                     f"<td>{html.escape(', '.join(failing) or '-')}</td>"
-                     f"<td>{'minted' if tok else '-'}</td></tr>")
-        body += "</table>"
-
-    # renders inline
-    imgs = _recent_renders(start_ts) if start_ts else []
+    # Guess current run folder from newest render path
+    gallery_url = "/gallery?run=current"
     if imgs:
-        body += "<h2>Renders</h2><div class='imgs'>"
-        for p in imgs:
-            rel = _render_url(p)
-            body += f"<img src='/render?path={rel}' alt='{html.escape(p.name)}'>"
-        body += "</div>"
-
-    # per-step code (plans + cadquery code as the agent wrote them)
-    code_steps = [s for s in steps if s["event_type"] in ("execution_result", "code_generated")
-                  and s["step"] not in (0, None) and s["code"].strip()]
-    if code_steps:
-        body += "<h2>What the AI did (code per step — plans &amp; CadQuery)</h2>"
-        for s in code_steps[-40:]:
-            head = next((c for c in s["code"].splitlines() if c.strip() and not c.strip().startswith("#")),
-                        "step")
-            err = " !!" if s.get("hasError") else ""
-            body += (f"<details><summary>step {html.escape(str(s['step']))}: "
-                     f"{html.escape(head.strip()[:90])}{err}</summary>"
-                     f"<pre>{html.escape(s['code'][:6000])}</pre>")
-            out_txt = s.get("output")
-            if out_txt:
-                body += f"<strong>Response:</strong><pre class='box'>{html.escape(str(out_txt)[:10000])}</pre>"
-            body += "</details>"
-
-    if st["status"] == "done" and st["result"]:
-        r = st["result"]
-        body += (f"<h2 class='ok'>Done</h2><p class='ok'>Verdict: {html.escape(str(r.get('verdict')))} | "
-                 f"Trust: {html.escape(str(r.get('trust_tier')))} | Title: {html.escape(str(r.get('title')))}</p>")
         try:
-            body += _final_panel(r)
-        except Exception as e:
-            body += f"<p class='note'>(final panel unavailable: {html.escape(str(e))})</p>"
-    elif st["status"] == "failed":
-        body += f"<p class='err'>FAILED: {html.escape(str(st.get('error')))}</p>"
-        try:
-            body += _final_panel(None)   # a best-effort artifact may still exist
+            rel = imgs[0].relative_to(RENDERS)
+            if len(rel.parts) > 1:
+                gallery_url = "/gallery?run=" + urllib.parse.quote(rel.parts[0])
         except Exception:
             pass
 
-    if narrative:
-        body += "<h2>Pipeline log</h2><pre class='box'>" + html.escape("\n".join(narrative)) + "</pre>"
-    if st["status"] == "running":
-        body += "<p class='note'>Running &mdash; auto-refreshes every 3s.</p>"
-    body += '<p><a href="/">&larr; new run</a></p>'
-    return _page(body)
+    final_html = ""
+    if st["status"] == "done" and st.get("result"):
+        r = st["result"]
+        final_html = (
+            f"<div class='section-card'><h2 class='ok'>Done</h2>"
+            f"<p class='ok'>Verdict: {html.escape(str(r.get('verdict')))} · "
+            f"Trust: {html.escape(str(r.get('trust_tier')))} · "
+            f"Title: {html.escape(str(r.get('title')))}</p>")
+        try:
+            final_html += _final_panel(r)
+        except Exception as e:
+            final_html += f"<p class='note'>(final panel unavailable: {html.escape(str(e))})</p>"
+        final_html += "</div>"
+    elif st["status"] == "failed":
+        final_html = f"<div class='section-card'><p class='err'>FAILED: {html.escape(str(st.get('error')))}</p>"
+        try:
+            final_html += _final_panel(None)
+        except Exception:
+            pass
+        final_html += "</div>"
+
+    n_all = len(all_imgs)
+    renders_html = _imgs_html(imgs, limit=12)
+    if n_all > 12:
+        renders_html += (f"<p class='note'>{n_all} renders total · "
+                         f"<a href='{html.escape(gallery_url)}'>Open full gallery →</a></p>")
+    elif n_all:
+        renders_html += (f"<p class='note'><a href='{html.escape(gallery_url)}'>"
+                         f"Open gallery ({n_all}) →</a></p>")
+
+    return {
+        "status": st.get("status") or "idle",
+        "prompt": st.get("prompt"),
+        "mode": st.get("mode"),
+        "workflow_id": st.get("workflow_id"),
+        "mode_html": _mode_html(st),
+        "verdicts_html": _verdicts_html(steps),
+        "renders_html": renders_html,
+        "steps_html": (
+            '<div class="toolbar">'
+            '<button type="button" class="secondary" data-expand-all="#live-steps details[data-persist]">Expand all</button>'
+            '<button type="button" class="secondary" data-collapse-all="#live-steps details[data-persist]">Collapse all</button>'
+            '</div>' + _steps_html(steps)
+        ),
+        "log_text": "\n".join(narrative),
+        "final_html": final_html,
+        "gallery_url": gallery_url,
+        "render_count": n_all,
+        "step_count": len(steps),
+    }
+
+
+def _status_page() -> bytes:
+    """Live run view — JS polls /api/status (no meta-refresh; details stay open)."""
+    with _LOCK:
+        st = dict(_RUN)
+    payload = _status_payload()
+    # Seed initial HTML so first paint works without JS
+    body = f"""
+<div id="live-root" data-status="{html.escape(str(st.get('status') or 'idle'))}">
+  <div class="status-head">
+    <h1>Live run</h1>
+    <span id="live-status-label" class="badge {'live' if st.get('status')=='running' else 'off'}">{html.escape(str(st.get('status') or 'idle'))}</span>
+    <a class="btn" id="live-gallery-link" href="{html.escape(payload.get('gallery_url') or '/gallery')}" style="text-decoration:none;background:var(--bg-soft);color:var(--text);padding:7px 12px;border-radius:999px;border:1px solid var(--border);font-size:13px">Full gallery</a>
+  </div>
+  <p class="note">prompt: {html.escape(str(st.get('prompt')))}</p>
+  <div id="live-mode">{payload.get('mode_html') or ''}</div>
+
+  <div class="section-card">
+    <h2>Build / verify iterations</h2>
+    <div id="live-verdicts">{payload.get('verdicts_html') or "<p class='note'>No verdicts yet.</p>"}</div>
+  </div>
+
+  <div class="section-card">
+    <h2>Renders</h2>
+    <div id="live-renders">{payload.get('renders_html') or "<p class='note'>No renders yet.</p>"}</div>
+  </div>
+
+  <div class="section-card">
+    <h2>What the AI is doing</h2>
+    <p class="note">Steps stay open while the run polls live (no full-page refresh).</p>
+    <div id="live-steps">{payload.get('steps_html') or ''}</div>
+  </div>
+
+  <div id="live-final">{payload.get('final_html') or ''}</div>
+
+  <div class="section-card">
+    <h2>Pipeline log</h2>
+    <pre class="box" id="live-log">{html.escape(payload.get('log_text') or '')}</pre>
+  </div>
+  <p class="note" style="margin-top:16px"><a href="/">← new run</a> · <a href="/runs">all runs</a></p>
+</div>
+"""
+    return _page(body, title="ForgeCAD — Live run")
+
+
+def _gallery_page(run: str = None) -> bytes:
+    """Dedicated full-render gallery (all images, lightbox)."""
+    run = (run or "").strip()
+    with _LOCK:
+        start_ts = _RUN.get("start_ts") or 0
+    paths = []
+    title = "Render gallery"
+    if run in ("", "current", "live"):
+        paths = _recent_renders(start_ts, limit=None) if start_ts else _all_run_renders()
+        title = "Gallery — current / recent run"
+    else:
+        paths = _all_run_renders(run_label=run)
+        title = f"Gallery — {run}"
+
+    # List available run folders
+    folders = []
+    try:
+        folders = sorted(
+            [p.name for p in RENDERS.iterdir() if p.is_dir()],
+            key=lambda n: (RENDERS / n).stat().st_mtime,
+            reverse=True,
+        )[:40]
+    except Exception:
+        pass
+    folder_links = " · ".join(
+        f'<a href="/gallery?run={urllib.parse.quote(f)}">{html.escape(f)}</a>' for f in folders
+    ) or "<span class='note'>no run folders yet</span>"
+
+    if not paths:
+        grid = "<p class='note'>No PNG renders found for this selection.</p>"
+    else:
+        cells = []
+        for p in paths:
+            rel = _render_url(p)
+            cells.append(
+                f'<figure><img src="/render?path={rel}" alt="{html.escape(p.name)}" '
+                f'data-name="{html.escape(p.name)}">'
+                f'<figcaption>{html.escape(p.name)}</figcaption></figure>')
+        grid = f'<div class="gallery-grid" data-gallery>{"".join(cells)}</div>'
+
+    body = f"""
+<h1>{html.escape(title)}</h1>
+<p class="note">{len(paths)} image(s) · click any to open lightbox (← → Esc)</p>
+<div class="card" style="margin-bottom:16px">
+  <p class="note" style="margin:0"><b>Runs:</b> <a href="/gallery?run=current">current</a> · {folder_links}</p>
+</div>
+{grid}
+<p class="note" style="margin-top:16px"><a href="/status">← live run</a> · <a href="/runs">all runs</a></p>
+"""
+    return _page(body, wide=True, title="ForgeCAD — Gallery")
 
 
 # ----------------------------------------------------------------- run drivers
@@ -664,10 +983,10 @@ def _run_detail_page(run_id) -> bytes:
             if hits:
                 imgs.append(hits[0])
         if imgs:
-            b.append("<h2>Render</h2><div class='imgs'>")
+            b.append("<h2>Render</h2><div class='imgs' data-gallery>")
             for fp in imgs:
                 rel = _render_url(fp)
-                b.append(f"<img src='/render?path={rel}'>")
+                b.append(f"<img src='/render?path={rel}' alt='{html.escape(fp.name)}'>")
             b.append("</div>")
 
     # ---- 3. ForgeCAD handoff (exact parametric JSON + exact CadQuery) -------
@@ -762,7 +1081,8 @@ def _run_detail_page(run_id) -> bytes:
             outp = str(s.get("output") or "")
             if outp.strip():
                 body += "<div class='note'>output / response:</div><pre>" + html.escape(outp[:20000]) + "</pre>"
-            b.append(f"<details><summary>{summ}</summary>{body}</details>")
+            pid = f"run-{html.escape(str(run_id))}-step-{html.escape(str(s.get('step')))}"
+            b.append(f"<details data-persist='{pid}'><summary>{summ}</summary>{body}</details>")
         b.append("<p class='note'>Note: the engine exposes no separate hidden chain-of-thought "
                  "(<code>reasoning_tokens=0</code>) — for this code-RLM, its \u201creasoning\u201d is "
                  "the code + comments it writes, which is shown above in full.</p>")
@@ -776,18 +1096,24 @@ def _run_detail_page(run_id) -> bytes:
                       and s["step"] not in (0, None) and s["code"].strip()]
                 if cs:
                     b.append("<h2>Inner steps &mdash; code per step</h2>")
+                    b.append('<div class="toolbar">'
+                             '<button type="button" class="secondary" data-expand-all="details[data-persist]">Expand all</button>'
+                             '<button type="button" class="secondary" data-collapse-all="details[data-persist]">Collapse all</button>'
+                             '</div>')
                     for s in cs[-60:]:
                         head = next((c for c in s["code"].splitlines()
                                      if c.strip() and not c.strip().startswith("#")), "step")
                         err = " !!" if s.get("hasError") else ""
-                        b.append(f"<details><summary>step {html.escape(str(s['step']))}: "
+                        pid = f"run-fb-{html.escape(str(s['step']))}"
+                        b.append(f"<details data-persist='{pid}'><summary>step {html.escape(str(s['step']))}: "
                                  f"{html.escape(head.strip()[:90])}{err}</summary><pre>"
                                  + html.escape(s["code"][:20000]) + "</pre></details>")
             except Exception:
                 pass
 
-    b.append("<p><a href='/runs'>&larr; all runs</a></p>")
-    return _page("\n".join(b))
+    # link to gallery for this run if we can infer a folder
+    b.append("<p><a href='/runs'>&larr; all runs</a> · <a href='/gallery'>gallery</a></p>")
+    return _page("\n".join(b), title="ForgeCAD — Run detail")
 
 
 def _analytics_page() -> bytes:
@@ -807,36 +1133,65 @@ def _analytics_page() -> bytes:
 def _temporal_page(msg: str = "") -> bytes:
     s = _temporal_status()
 
-    def b(ok, on, off):
-        return f"<span class='badge {'on' if ok else 'off'}'>{on if ok else off}</span>"
+    def b(ok, on, off, warn=False):
+        cls = "on" if ok else ("warn" if warn else "off")
+        return f"<span class='badge {cls}'>{on if ok else off}</span>"
 
-    up = s["server_reachable"] and s["worker_alive"]
-    toggle = ('<form method="POST" action="/temporal/stop"><button type="submit">Stop Temporal</button></form>'
-              if up else
-              '<form method="POST" action="/temporal/start"><button type="submit">Start Temporal</button></form>')
-    note = f"<p class='note'>{html.escape(msg)}</p>" if msg else ""
+    healthy = s.get("health") == "healthy"
+    toggle = (
+        '<form method="POST" action="/temporal/stop" style="display:inline">'
+        '<button type="submit" class="secondary">Stop Temporal</button></form>'
+        if (s.get("worker_alive") or s.get("owned_by_ui")) else
+        '<form method="POST" action="/temporal/start" style="display:inline">'
+        '<button type="submit">Start Temporal</button></form>'
+    )
+    note = f"<div class='banner {'t' if not msg.startswith('Could') else 'w'}'>{html.escape(msg)}</div>" if msg else ""
     if not s["cli"]:
-        note += ("<p class='err'>The Temporal CLI is not installed (separate from the pip SDK). "
-                 "Install it: <code>brew install temporal</code> "
-                 "(or <code>curl -sSf https://temporal.download/cli.sh | sh</code>), then click Start.</p>")
-    title_tip = _info("One-click start/stop of the durable Temporal server + worker. No terminal "
-                      "commands needed (the CLI must be installed once).")
-    badges = ("<p>" + b(s["cli"], "CLI installed", "CLI missing") + " "
-              + b(s["sdk"], "SDK installed", "SDK missing") + " "
-              + b(s["server_reachable"], "server reachable", "server down") + " "
-              + b(s["worker_alive"], "worker running", "worker stopped") + "</p>")
-    hint = ("<p class='note'>Starting can take a few seconds (the dev server boots, then the worker "
-            "registers). When it's up, new runs go durable automatically and appear under "
-            "<a href='/runs'>Runs</a>; inspect the workflow timeline in the "
-            "<a href='http://localhost:8233' target='_blank' rel='noopener'>Temporal Web UI &nearr;</a>.</p>")
-    body = "<h1>Temporal control " + title_tip + "</h1>" + note + badges + toggle + hint
+        note += ("<div class='banner w'>Temporal CLI is not installed (separate from the pip SDK). "
+                 "Install: <code>brew install temporal</code> "
+                 "(or <code>curl -sSf https://temporal.download/cli.sh | sh</code>), then click Start.</div>")
+    if s.get("foreign_grpc"):
+        note += (
+            f"<div class='banner w'><b>Port conflict detected.</b> gRPC "
+            f"<code>{html.escape(str(s.get('grpc_addr')))}</code> answers, but ForgeCAD Web UI "
+            f"<code>{html.escape(str(s.get('web_ui_url')))}</code> is down — this usually means "
+            f"<b>another project's Docker Temporal</b> owns :7233 (e.g. GAH). "
+            f"Stop it (<code>docker stop gah-temporal gah-temporal-ui gah-temporal-db</code>) "
+            f"then Start here, or the Dashboard link will stay broken.</div>")
+
+    badges = (
+        "<p style='display:flex;flex-wrap:wrap;gap:8px;align-items:center'>"
+        + b(s["cli"], "CLI installed", "CLI missing") + " "
+        + b(s["sdk"], "SDK installed", "SDK missing") + " "
+        + b(s.get("grpc_reachable"), "gRPC up", "gRPC down",
+            warn=s.get("foreign_grpc")) + " "
+        + b(s.get("web_ui_reachable"), "Web UI up", "Web UI down",
+            warn=s.get("grpc_reachable") and not s.get("web_ui_reachable")) + " "
+        + b(s.get("worker_alive"), "worker running", "worker stopped") + " "
+        + b(s.get("owned_by_ui"), "server owned by UI", "server not ours",
+            warn=s.get("grpc_reachable") and not s.get("owned_by_ui"))
+        + f" <span class='badge {'on' if healthy else ('warn' if s.get('health')=='partial' else 'off')}'>"
+        f"health: {html.escape(str(s.get('health')))}</span></p>"
+    )
+    ui = html.escape(str(s.get("web_ui_url") or _temporal_ui_url()))
+    if s.get("web_ui_reachable"):
+        dash = (f"<p class='note'>Inspect workflows: "
+                f"<a href='{ui}' target='_blank' rel='noopener'>Temporal Web UI ↗</a></p>")
+    else:
+        dash = (f"<p class='note'>Dashboard URL <code>{ui}</code> is <b>not reachable</b> — "
+                f"fix the conflict above before using durable runs.</p>")
+
+    hint = ("<p class='note'>Starting can take a few seconds. When <b>healthy</b>, durable runs "
+            "appear under <a href='/runs'>Runs</a>. Direct mode still works with Temporal off.</p>")
+    body = (f"<h1>Temporal control {_info('Multi-signal health: gRPC, Web UI, worker, ownership.')}</h1>"
+            + note + badges + f"<div style='margin:12px 0'>{toggle}</div>" + dash + hint)
     wt = _tail(LOGS / "temporal_worker.log")
-    st = _tail(LOGS / "temporal_server.log")
+    stlog = _tail(LOGS / "temporal_server.log")
     if wt:
-        body += "<h2>worker log (tail)</h2><pre class='box'>" + html.escape(wt) + "</pre>"
-    if st:
-        body += "<h2>server log (tail)</h2><pre class='box'>" + html.escape(st) + "</pre>"
-    return _page(body)
+        body += "<div class='section-card'><h2>worker log (tail)</h2><pre class='box'>" + html.escape(wt) + "</pre></div>"
+    if stlog:
+        body += "<div class='section-card'><h2>server log (tail)</h2><pre class='box'>" + html.escape(stlog) + "</pre></div>"
+    return _page(body, title="ForgeCAD — Temporal")
 
 
 def _do_run(prompt, established_qa, image_path):
@@ -976,10 +1331,12 @@ def _safe_serve(handler, path_param, allowed_dir, attachment=False):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, body: bytes, code=200):
+    def _send(self, body: bytes, code=200, content_type="text/html; charset=utf-8"):
         self.send_response(code)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        if content_type.startswith("application/json"):
+            self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -1055,7 +1412,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
-        if parsed.path == "/render":
+        if parsed.path.startswith("/static/"):
+            # Serve only under ui/static (path traversal rejected by _safe_serve)
+            name = parsed.path[len("/static/"):].lstrip("/")
+            _safe_serve(self, f"ui/static/{name}", STATIC)
+        elif parsed.path == "/api/status":
+            try:
+                payload = json.dumps(_status_payload()).encode("utf-8")
+                self._send(payload, content_type="application/json; charset=utf-8")
+            except Exception as e:
+                err = json.dumps({"status": "error", "error": str(e)}).encode("utf-8")
+                self._send(err, code=500, content_type="application/json; charset=utf-8")
+        elif parsed.path == "/render":
             _safe_serve(self, (qs.get("path") or [""])[0], RENDERS)
         elif parsed.path == "/download":
             _safe_serve(self, (qs.get("path") or [""])[0], EXPORTS, attachment=True)
@@ -1063,6 +1431,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(_runs_page())
         elif parsed.path == "/run_detail":
             self._send(_run_detail_page((qs.get("run_id") or [""])[0]))
+        elif parsed.path == "/gallery":
+            self._send(_gallery_page((qs.get("run") or [""])[0]))
         elif parsed.path == "/cqscript":
             self._serve_cqscript((qs.get("run_id") or [""])[0])
         elif parsed.path == "/handoff":

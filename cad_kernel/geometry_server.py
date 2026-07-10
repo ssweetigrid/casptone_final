@@ -330,10 +330,21 @@ def _build_verify_render_impl(plan: dict, declared_bbox: list = None,
     fidelity_reject = fidelity_status == "reject"
     contains_custom = any((s or {}).get("primitive_type") == "custom"
                           for s in (plan.get("primitives_sequence") or []))
-    trust_tier = "certified" if (fidelity_pass and not contains_custom) else "needs_review"
-    final_pass = geom_pass  # fidelity no longer gates the verdict/token
+    # L3 (1783682960): never brand "certified" when fidelity rejected the form, or when the
+    # battery flagged multi-component islands / vacuous assembly structure (even if we still mint
+    # a delivery token on pure geom for needs_review). Token remains geom-gated; tier is honest.
+    structure_flags = {c.get("name") for c in (v.get("checks") or [])
+                       if not c.get("passed") and c.get("name") in
+                       ("component_count", "assembly_structure", "parts_sound", "assembly_coherent")}
+    # If geom_pass, structure checks all passed; still block certified on fidelity_reject.
+    trust_tier = ("certified"
+                  if (fidelity_pass and not contains_custom and geom_pass and not fidelity_reject)
+                  else "needs_review")
+    final_pass = geom_pass  # fidelity no longer gates the verdict/token (delivery preserved)
     if geom_pass:
         out["trust_tier"] = trust_tier
+        if fidelity_reject:
+            out["trust_tier"] = "needs_review"  # explicit: form reject => never certified
 
     # The ledger sees the GEOMETRY verdict (fidelity is advisory, not a failing check).
     base_advice = _record_and_advise(plan_hash, failing, verdict_pass=final_pass)
@@ -414,6 +425,49 @@ def _build_verify_render_impl(plan: dict, declared_bbox: list = None,
                                   f"where intended (tighten your offsets if not).")
     except Exception as e:
         print(f"[geometry_server] snap surfacing skipped: {e}", file=sys.stderr)
+
+    # Joint-centric feedback (general layout capability): when the plan was compiled from a joint
+    # graph (or carries _joints metadata), surface per-joint status + part frames + pair gaps so
+    # the agent repairs NAMED joints instead of guessing absolute coordinates from prose alone.
+    try:
+        from joint_compile import (
+            JOINTS_META_KEY, diagnose_joints, compute_part_frames, pair_gaps_from_coherence,
+        )
+    except Exception:
+        try:
+            from cad_kernel.joint_compile import (
+                JOINTS_META_KEY, diagnose_joints, compute_part_frames, pair_gaps_from_coherence,
+            )
+        except Exception:
+            JOINTS_META_KEY = "_joints"
+            diagnose_joints = None
+            compute_part_frames = None
+            pair_gaps_from_coherence = None
+    try:
+        if diagnose_joints is not None and (plan.get(JOINTS_META_KEY) or plan.get("joints_meta")):
+            _frames = compute_part_frames(meta.get("part_solids")) if compute_part_frames else {}
+            if _frames:
+                out["part_frames"] = _frames
+            _coh = v.get("coherence") or {}
+            if pair_gaps_from_coherence is not None:
+                _gaps = pair_gaps_from_coherence(_coh)
+                if _gaps:
+                    out["pair_gaps"] = _gaps
+            _jrep = diagnose_joints(plan, part_frames=_frames, coherence=_coh)
+            if _jrep:
+                out["joint_reports"] = _jrep
+                _fails = [r for r in _jrep if r.get("status") == "fail"]
+                if _fails and not geom_pass:
+                    _lines = []
+                    for r in _fails[:6]:
+                        _lines.append(
+                            f"JOINT {r.get('joint')!r} ({r.get('type')}): "
+                            f"{r.get('fix') or r.get('metrics')}")
+                    out["next_action"] = (
+                        "JOINT REPORTS (fix these named joints, then recompile_joints / rebuild):\n"
+                        + "\n".join(_lines) + "\n" + out.get("next_action", ""))
+    except Exception as e:
+        print(f"[geometry_server] joint_reports skipped: {e}", file=sys.stderr)
 
     if final_pass:
         secret = os.environ.get(SECRET_ENV_VAR)
