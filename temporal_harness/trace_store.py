@@ -29,6 +29,7 @@ _RUN_COLUMNS = (
     "prompt_tokens", "completion_tokens", "est_cost", "duration_s", "primitives_used",
     "measured_bbox", "log_file", "export_paths", "source", "plan_json", "cadquery_code",
     "handoff_json", "verification_token",
+    "user_id", "model_name", "cached_tokens", "reasoning_tokens",
 )
 _EVENT_COLUMNS = (
     "run_id", "step", "event_type", "verdict", "failing_checks", "fidelity_status",
@@ -84,7 +85,9 @@ def connect(db_path_=None) -> sqlite3.Connection:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_steps_run ON steps(run_id)")
     # Migrate older DBs that predate these columns (fail-open per column).
     _ensure_columns(conn, "runs", {"plan_json": "TEXT", "cadquery_code": "TEXT",
-                                   "handoff_json": "TEXT", "verification_token": "TEXT"})
+                                   "handoff_json": "TEXT", "verification_token": "TEXT",
+                                   "user_id": "TEXT", "model_name": "TEXT",
+                                   "cached_tokens": "INTEGER", "reasoning_tokens": "INTEGER"})
     _ensure_columns(conn, "events", {"png": "TEXT"})
     conn.commit()
     return conn

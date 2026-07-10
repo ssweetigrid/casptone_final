@@ -53,6 +53,17 @@ _SKILLS = {
 }
 
 
+def _trace_tool(tool: str, ok: bool = None, detail=None, verdict: str = None):
+    """Fail-open live tool timeline (never crashes MCP)."""
+    try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from temporal_harness import tracer
+        tracer.emit_tool(tool, ok=ok, detail=detail, verdict=verdict)
+    except Exception:
+        pass
+
+
 @mcp.tool()
 def read_workspace_file(filename: str) -> str:
     """Read a file from the host workspace filesystem.
@@ -100,10 +111,14 @@ def load_skill(topic: str) -> str:
     'verify' (build-stage verification discipline). Returns the skill text."""
     path = _SKILLS.get(topic)
     if path is None:
+        _trace_tool("load_skill", ok=False, detail={"topic": topic})
         return (f"[unknown skill '{topic}'] available topics: {sorted(_SKILLS)}")
     try:
-        return path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8")
+        _trace_tool("load_skill", ok=True, detail={"topic": topic, "chars": len(text)})
+        return text
     except Exception as e:
+        _trace_tool("load_skill", ok=False, detail={"topic": topic, "error": str(e)})
         return f"[skill '{topic}' could not be loaded: {e}]"
 
 
@@ -130,6 +145,7 @@ def validate_plan(plan: dict) -> "ToolResult":
                              "valid_primitive_types": []})
     try:
         GeometryPlan(**plan)
+        _trace_tool("validate_plan", ok=True)
         return ToolResult(**{"valid": True, "errors": [], "valid_primitive_types": valid_types})
     except Exception as e:
         errors = []
@@ -139,6 +155,7 @@ def validate_plan(plan: dict) -> "ToolResult":
                 errors.append({"location": loc, "message": err.get("msg", "")})
         else:
             errors = [{"location": "", "message": str(e)}]
+        _trace_tool("validate_plan", ok=False, detail={"n_errors": len(errors)})
         return ToolResult(**{"valid": False, "errors": errors, "valid_primitive_types": valid_types})
 
 
@@ -162,8 +179,10 @@ def validate_joints(parts: dict = None, joints: list = None, nodes: dict = None)
     from schemas.joints import validate_joint_graph
     try:
         r = validate_joint_graph(parts or {}, joints or [], nodes or {})
+        _trace_tool("validate_joints", ok=bool(r.get("ok")), detail={"n_joints": len(joints or [])})
         return ToolResult(**r)
     except Exception as e:
+        _trace_tool("validate_joints", ok=False, detail={"error": str(e)})
         return ToolResult(**{"ok": False, "errors": [str(e)], "warnings": []})
 
 
@@ -183,8 +202,10 @@ def compile_member(from_pt: list, to_pt: list, radius: float, name: str = "membe
     from cad_kernel.joint_compile import compile_member as _cm
     try:
         step = _cm(from_pt, to_pt, float(radius), name=name, part=part, operation=operation)
+        _trace_tool("compile_member", ok=True, detail={"name": name})
         return ToolResult(**{"ok": True, "step": step})
     except Exception as e:
+        _trace_tool("compile_member", ok=False, detail={"error": str(e)})
         return ToolResult(**{"ok": False, "error": str(e), "step": None})
 
 
@@ -227,8 +248,11 @@ def compile_joints(parts: dict = None, joints: list = None, nodes: dict = None,
             assumptions=assumptions,
             overall_dimensions=overall_dimensions,
         )
+        _trace_tool("compile_joints", ok=bool(r.get("ok")),
+                    detail={"n_joints": len(joints or []), "n_parts": len(parts or {})})
         return ToolResult(**r)
     except Exception as e:
+        _trace_tool("compile_joints", ok=False, detail={"error": str(e)})
         return ToolResult(**{"ok": False, "errors": [str(e)], "warnings": [], "plan": None})
 
 

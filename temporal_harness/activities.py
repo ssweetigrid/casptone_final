@@ -1,32 +1,124 @@
 """
-activities.py — Temporal Activities: THIN wrappers over ForgeCAD's EXISTING functions.
+activities.py — Temporal Activities: thin wrappers over ForgeCAD + coarse stages.
 
-The heavy work stays in the unchanged orchestrator. These activities only adapt its functions to
-Temporal's side-effect boundary and report a structured summary so the workflow (and the trace
-store) can record the outcome. Requires `temporalio` (only imported when you run the worker).
+Fine-grained RLM tool steps are NOT Temporal activities (history explosion). They are
+recorded via tracer.emit (SQLite + in-memory) and surface here as activity.heartbeat details
+on the long rlm_pipeline stage.
+
+On failure/timeout/cancel: promote best-effort checkpoint into exports/<run_id>/ and write a
+review package so the run never ends with an empty exports folder + silent "Running" forever.
 """
 
 import os
 import sys
+import threading
+import time
+from pathlib import Path
 
 from temporalio import activity
 
+# Names the worker MUST register. UI/tests use this to detect a stale worker process.
+REQUIRED_ACTIVITY_NAMES = (
+    "create_run_activity",
+    "clarify_activity",
+    "run_pipeline_activity",
+    "export_finalize_activity",
+    "ingest_activity",
+)
+
 
 def _ensure_path():
-    """Put the repo root on sys.path so `import orchestrator` works. Called INSIDE activities (which
-    run on the host executor, not the Temporal workflow sandbox), so filesystem access is allowed.
-    Deliberately NOT done at module import time — the sandbox re-imports this module and forbids
-    `Path.resolve()`/filesystem calls (RestrictedWorkflowAccessError)."""
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if root not in sys.path:
         sys.path.insert(0, root)
+    return root
+
+
+def _write_failure_artifacts(rid: str, prompt: str, error: str, result: dict = None) -> dict:
+    """Best-effort: promote checkpoint, collect renders, write review package. Never raises."""
+    out = {"review_key": None, "export_files": [], "salvaged": False, "log_file": None}
+    root = _ensure_path()
+    try:
+        import orchestrator
+        # Promote any banked checkpoint (geometry kernel wrote FORGECAD_CHECKPOINT_FILE)
+        ckpt = os.environ.get("FORGECAD_CHECKPOINT_FILE")
+        promoted = None
+        if ckpt and os.path.exists(ckpt):
+            try:
+                promoted = orchestrator._promote_best_candidate(ckpt)
+                out["salvaged"] = bool(promoted)
+            except Exception as e:
+                out["promote_error"] = str(e)
+        # List exports for this run
+        exp = Path(root) / "exports" / rid
+        if exp.is_dir():
+            out["export_files"] = sorted(p.name for p in exp.iterdir() if p.is_file())[:40]
+        # Log path from result or content match
+        if isinstance(result, dict) and result.get("log_file"):
+            out["log_file"] = result.get("log_file")
+        elif isinstance(result, dict) and result.get("result") and isinstance(result["result"], dict):
+            out["log_file"] = result["result"].get("log_file")
+        # Review package always (renders from this run folder only)
+        try:
+            import review_store
+            rend = []
+            rdir = Path(root) / "renders" / rid
+            if rdir.is_dir():
+                rend = [str(p) for p in sorted(rdir.glob("*.png"),
+                                               key=lambda p: p.stat().st_mtime, reverse=True)[:24]]
+            if isinstance(result, dict):
+                rr = result.get("render") or (result.get("result") or {}).get("render")
+                if rr:
+                    rend = [str(rr)] + [x for x in rend if x != str(rr)]
+            exports = []
+            if exp.is_dir():
+                exports = [str(p) for p in exp.iterdir() if p.is_file()]
+            bare = rid.replace("forgecad-ui-", "") if rid.startswith("forgecad-ui-") else rid
+            pkg = review_store.build_package_from_run(
+                run_key=f"ui-{bare}",
+                prompt=prompt or rid,
+                title=(result or {}).get("title") if isinstance(result, dict) else None,
+                geometry_status="FAIL",
+                geometry_checks=[],
+                fidelity_status=None,
+                trust_tier="needs_review",
+                render_paths=rend,
+                export_paths=exports,
+                log_file=out.get("log_file"),
+                verdict=None,
+                extra={"error": error, "salvaged": out["salvaged"]},
+            )
+            out["review_key"] = (pkg or {}).get("run_key")
+        except Exception as e:
+            out["review_error"] = str(e)
+    except Exception as e:
+        out["artifact_error"] = str(e)
+    return out
+
+
+@activity.defn
+def create_run_activity(request: dict) -> dict:
+    """Allocate run identity + artifact dirs. Coarse stage 1."""
+    root = _ensure_path()
+    rid = activity.info().workflow_id
+    prompt = (request or {}).get("prompt") or ""
+    for sub in ("exports", "renders", "logs"):
+        os.makedirs(os.path.join(root, sub, rid) if sub != "logs" else os.path.join(root, sub),
+                    exist_ok=True)
+    # exports/renders per-run folders used by orchestrator via FORGECAD_RUN_LABEL
+    os.makedirs(os.path.join(root, "exports", rid), exist_ok=True)
+    os.makedirs(os.path.join(root, "renders", rid), exist_ok=True)
+    try:
+        from temporal_harness import tracer
+        tracer.emit(rid, "pipeline_phase", detail={"phase": "create_run", "prompt": prompt[:200]})
+    except Exception:
+        pass
+    return {"run_id": rid, "prompt": prompt, "ok": True}
 
 
 @activity.defn
 def clarify_activity(prompt: str) -> list:
-    """Run the dedicated clarifier pass. Returns the [{question, answer}] facts (possibly empty).
-    NOTE: in a non-interactive worker, set GEOMETRY_CLARIFY_AUTO or accept the UNANSWERED fallback;
-    the orchestrator already degrades to sensible defaults when answers are unavailable."""
+    """Run the dedicated clarifier pass. Returns [{question, answer}] (possibly empty)."""
     _ensure_path()
     import orchestrator
     config, llm_kwargs, flags = orchestrator.load_run_config()
@@ -39,24 +131,132 @@ def clarify_activity(prompt: str) -> list:
 
 @activity.defn
 def run_pipeline_activity(prompt: str, qa: list, reference_image_path: str = None) -> dict:
-    """Run the full ForgeCAD pipeline (build -> verify -> token gate -> export -> checkpoint).
-    Catches PipelineError so the workflow records a clean outcome instead of crashing."""
-    _ensure_path()
+    """Full RLM + host pipeline. Heartbeats stream last tracer events into Temporal UI.
+
+    On failure: write review + attempt checkpoint salvage so exports/ is not left empty forever.
+    Activity name kept as run_pipeline_activity for back-compat with older workers/docs.
+    """
+    root = _ensure_path()
     import orchestrator
+    from temporal_harness import tracer
+
+    rid = activity.info().workflow_id
+    os.environ["FORGECAD_RUN_LABEL"] = rid
+    os.environ["FORGECAD_RUN_ID"] = rid
+    # user attribution for cost dashboard (set by UI/worker env)
+    if not os.environ.get("FORGECAD_USER_ID"):
+        os.environ["FORGECAD_USER_ID"] = os.environ.get("FORGECAD_USER", "default")
+    tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_pipeline_start"})
+
+    stop = threading.Event()
+    hb_errors = []
+
+    def _heartbeat_loop():
+        # Immediate first heartbeat so a kill within the first few minutes is still detected
+        while True:
+            try:
+                last = tracer.last_event(rid) or {}
+                activity.heartbeat({
+                    "run_id": rid,
+                    "tool": last.get("tool") or last.get("event_type"),
+                    "event_type": last.get("event_type"),
+                    "verdict": last.get("verdict"),
+                    "failing_checks": last.get("failing_checks"),
+                    "ts": last.get("ts") or time.time(),
+                })
+            except Exception as e:
+                name = type(e).__name__
+                hb_errors.append(f"{name}: {e}")
+                if "Cancel" in name or "Complete" in name or "Activity" in name:
+                    break
+            if stop.wait(8.0):
+                break
+
+    hb = threading.Thread(target=_heartbeat_loop, name="forgecad-hb", daemon=True)
+    hb.start()
+    result = None
+    err = None
     try:
-        os.environ["FORGECAD_RUN_LABEL"] = activity.info().workflow_id
-        result = orchestrator.run_pipeline(prompt, qa or [], reference_image_path=reference_image_path)
+        result = orchestrator.run_pipeline(
+            prompt, qa or [], reference_image_path=reference_image_path, run_label=rid,
+        )
+        tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_pipeline_ok"},
+                    verdict="PASS" if (isinstance(result, dict) and result.get("ok")) else None)
         return {"ok": True, "result": result if isinstance(result, dict) else {"ok": True}}
     except orchestrator.PipelineError as e:
-        return {"ok": False, "error": f"PipelineError: {e}"}
+        err = f"PipelineError: {e}"
+        tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_pipeline_fail", "error": str(e)})
+        arts = _write_failure_artifacts(
+            rid, prompt, err,
+            result={"log_file": getattr(e, "log_file", None)})
+        return {"ok": False, "error": err, "artifacts": arts}
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        err = f"{type(e).__name__}: {e}"
+        tracer.emit(rid, "pipeline_phase",
+                    detail={"phase": "rlm_pipeline_error", "error": err})
+        arts = _write_failure_artifacts(rid, prompt, err)
+        return {"ok": False, "error": err, "artifacts": arts}
+    finally:
+        stop.set()
+        # Note: Temporal cancel/timeout may not run Python finally if the process is killed.
+        # Dual-stack + single address fix is what prevents the long zombie case.
+
+
+# Alias for newer naming in docs / workflows that prefer rlm_*
+rlm_pipeline_activity = run_pipeline_activity
+
+
+@activity.defn
+def export_finalize_activity(build: dict) -> dict:
+    """Summarize exports/handoff after pipeline (coarse stage).
+
+    Even on build.ok=False, re-attempt salvage/review so a timed-out pipeline still leaves
+    something under exports/ or an explicit review package.
+    """
+    root = _ensure_path()
+    rid = activity.info().workflow_id
+    exp = os.path.join(root, "exports", rid)
+    files = []
+    if os.path.isdir(exp):
+        files = sorted(os.listdir(exp))[:40]
+    ok = bool((build or {}).get("ok"))
+    arts = (build or {}).get("artifacts") or {}
+    if not ok and not files:
+        # Second chance salvage if pipeline activity returned without artifacts
+        try:
+            prompt = ""
+            arts = _write_failure_artifacts(
+                rid, prompt, (build or {}).get("error") or "build failed",
+                result=(build or {}).get("result"))
+            if os.path.isdir(exp):
+                files = sorted(os.listdir(exp))[:40]
+        except Exception:
+            pass
+    try:
+        from temporal_harness import tracer
+        tracer.emit(rid, "pipeline_phase",
+                    detail={"phase": "export_finalize", "files": files, "ok": ok,
+                            "artifacts": arts})
+    except Exception:
+        pass
+    return {
+        "ok": ok,
+        "export_dir": exp,
+        "files": files,
+        "error": None if ok else (build or {}).get("error"),
+        "artifacts": arts,
+        "empty_exports": not bool(files),
+        "note": (
+            None if files else
+            "No STL/STEP yet — exports appear only after PASS or successful best-effort salvage. "
+            "Live trace is in logs/ + renders/<run_id>/."
+        ),
+    }
 
 
 @activity.defn
 def ingest_activity(run_id_hint: str = None) -> dict:
-    """Fold the just-finished run's artifacts (logs/sessions/exports) into the SQLite trace store,
-    so the analytics/flywheel layer has the evidence. Returns a small summary. Fail-open."""
+    """Fold artifacts into the SQLite trace store. Fail-open."""
     _ensure_path()
     try:
         from temporal_harness import ingest, analytics, trace_store

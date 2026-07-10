@@ -1,13 +1,13 @@
 """
-worker.py — host the ForgeCAD workflow + activities and pull work from the task queue.
+worker.py — host ForgeCAD workflow + activities; pull from task queue.
 
-Run (after `temporal server start-dev`):
-    pip install -r temporal_harness/requirements.txt
-    PYTHONPATH=. RLM_MODEL_API_KEY=... .venv/bin/python -m temporal_harness.worker
+    PYTHONPATH=. .venv/bin/python -m temporal_harness.worker
 
-The activities are SYNC/blocking (they run the real CAD pipeline), so we give the worker a thread
-pool executor. Config via env: TEMPORAL_ADDRESS (default localhost:7233), TEMPORAL_NAMESPACE
-(default), TEMPORAL_TASK_QUEUE (default 'forgecad').
+Env:
+  TEMPORAL_ADDRESS (default 127.0.0.1:7234 via ports.py — same as UI/CLI)
+  TEMPORAL_NAMESPACE (default)
+  TEMPORAL_TASK_QUEUE (default forgecad)
+  FORGECAD_WORKER_THREADS (default 4) — concurrent activities per process
 """
 
 import asyncio
@@ -20,25 +20,56 @@ from temporalio.worker import Worker
 from temporal_harness import activities
 from temporal_harness.workflows import ForgeCADRunWorkflow
 
-ADDRESS = os.environ.get("TEMPORAL_ADDRESS", "localhost:7233")
+# Single source of truth with UI + forgecad CLI (default 127.0.0.1:7234)
+try:
+    from temporal_harness.ports import apply_env, grpc_addr
+    apply_env(os.environ)
+    ADDRESS = grpc_addr()
+except Exception:
+    ADDRESS = os.environ.get("TEMPORAL_ADDRESS", "127.0.0.1:7234")
 NAMESPACE = os.environ.get("TEMPORAL_NAMESPACE", "default")
 TASK_QUEUE = os.environ.get("TEMPORAL_TASK_QUEUE", "forgecad")
 
 
+def _threads() -> int:
+    """Concurrent activity threads = concurrent durable runs this process can host."""
+    try:
+        return max(2, int(os.environ.get("FORGECAD_WORKER_THREADS", "4")))
+    except Exception:
+        return 4
+
+
 async def main():
     client = await Client.connect(ADDRESS, namespace=NAMESPACE)
-    print(f"[worker] connected to {ADDRESS} (ns={NAMESPACE}); task_queue={TASK_QUEUE}")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+    n = _threads()
+    act_list = [
+        activities.create_run_activity,
+        activities.clarify_activity,
+        activities.run_pipeline_activity,
+        activities.export_finalize_activity,
+        activities.ingest_activity,
+    ]
+    names = list(getattr(activities, "REQUIRED_ACTIVITY_NAMES", ()) or ())
+    import sys as _sys
+    def _log(msg: str) -> None:
+        print(msg, flush=True)
+        try:
+            _sys.stderr.write(msg + "\n")
+            _sys.stderr.flush()
+        except Exception:
+            pass
+    _log(f"[worker] connected to {ADDRESS} (ns={NAMESPACE}); task_queue={TASK_QUEUE}; threads={n}")
+    _log(f"[worker] registered activities: {', '.join(names) or '(see act_list)'}")
+    _log("[worker] FORGECAD_WORKER_BUILD=v2-create_run")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n) as pool:
         worker = Worker(
             client,
             task_queue=TASK_QUEUE,
             workflows=[ForgeCADRunWorkflow],
-            activities=[activities.clarify_activity,
-                        activities.run_pipeline_activity,
-                        activities.ingest_activity],
+            activities=act_list,
             activity_executor=pool,
         )
-        print("[worker] running — submit jobs with `python -m temporal_harness.run \"<prompt>\"`")
+        _log("[worker] running — durable runs OK with create_run + export_finalize")
         await worker.run()
 
 

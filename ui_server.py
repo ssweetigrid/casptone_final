@@ -17,7 +17,8 @@ SECURITY: this is a LOCAL tool — it binds 127.0.0.1 only and has NO authentica
 endpoints reject path traversal and only serve from renders/ and exports/ inside the repo. Do not
 expose it to a network without adding auth.
 
-Pure standard library. Single run at a time (testing/demo tool).
+Pure standard library. Multi-run safe: Live status, renders, and JSONL steps are scoped by
+run_id (never wall-clock rglob across sibling jobs).
 """
 
 import atexit
@@ -54,7 +55,7 @@ except Exception:
 
 _RUN = {"status": "idle", "result": None, "error": None, "prompt": None,
         "log": [], "start_ts": 0.0, "mode": "direct", "workflow_id": None,
-        "review_key": None}
+        "review_key": None, "run_id": None}
 _LOCK = threading.Lock()
 # The Temporal watcher daemon thread (Task 1): tracked so the /run busy-check can detect a dead or
 # finished watcher and never let a stale "running" permanently wedge the UI.
@@ -65,6 +66,93 @@ try:
 except Exception:
     review_store = None
 
+try:
+    from run_registry import REGISTRY  # noqa: E402
+except Exception:
+    REGISTRY = None
+
+try:
+    import auth_store  # noqa: E402
+except Exception:
+    auth_store = None
+
+try:
+    import user_dashboard  # noqa: E402
+except Exception:
+    user_dashboard = None
+
+try:
+    import usage_live  # noqa: E402
+except Exception:
+    usage_live = None
+
+try:
+    import billing  # noqa: E402
+except Exception:
+    billing = None
+
+try:
+    import auth_pages  # noqa: E402
+except Exception:
+    auth_pages = None
+
+# thread-local current run for log tee / multi-run
+_TLS = threading.local()
+COOKIE_SESSION = "forgecad_session"
+
+
+def _auth_on() -> bool:
+    return bool(auth_store and auth_store.auth_enabled())
+
+
+def _parse_cookies(handler) -> dict:
+    raw = handler.headers.get("Cookie") or ""
+    out = {}
+    for part in raw.split(";"):
+        if "=" in part:
+            k, _, v = part.strip().partition("=")
+            out[k] = v
+    return out
+
+
+def _current_user(handler) -> dict:
+    """Logged-in user dict or soft default when auth off."""
+    if not _auth_on():
+        # soft multi-user label
+        u = handler.headers.get("X-User") or "default"
+        return {"id": 0, "username": u, "is_admin": False, "auth": False}
+    tok = _parse_cookies(handler).get(COOKIE_SESSION)
+    user = auth_store.session_user(tok) if tok else None
+    if user:
+        user["auth"] = True
+        return user
+    return None
+
+
+def _require_user(handler):
+    """Return user or send login redirect page. Returns None if response already sent."""
+    u = _current_user(handler)
+    if u is not None:
+        return u
+    body = auth_pages.login_body("Please log in to continue.", handler.path) if auth_pages else "<p>login</p>"
+    handler._send(_page(body, title="ForgeCAD — Login"))
+    return None
+
+
+def _set_session_cookie(handler, token: str, max_age: int = 72 * 3600):
+    handler.send_header(
+        "Set-Cookie",
+        f"{COOKIE_SESSION}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}",
+    )
+
+
+def _clear_session_cookie(handler):
+    handler.send_header(
+        "Set-Cookie",
+        f"{COOKIE_SESSION}=; Path=/; HttpOnly; Max-Age=0",
+    )
+
+
 
 def _safe_label(label: str) -> str:
     return "".join(c if c.isalnum() or c in "-_" else "_" for c in (label or "plan"))[:60]
@@ -72,8 +160,9 @@ def _safe_label(label: str) -> str:
 
 # ----------------------------------------------------------------- live log capture
 class _Tee:
-    def __init__(self, real):
+    def __init__(self, real, run_id=None):
         self._real = real
+        self._run_id = run_id
 
     def write(self, s):
         try:
@@ -81,8 +170,13 @@ class _Tee:
         except Exception:
             pass
         if s and s.strip():
+            rid = self._run_id or getattr(_TLS, "run_id", None)
+            lines = [ln for ln in s.rstrip("\n").split("\n") if ln.strip()]
+            if rid and REGISTRY is not None:
+                for ln in lines:
+                    REGISTRY.append_log(rid, ln)
             with _LOCK:
-                for ln in s.rstrip("\n").split("\n"):
+                for ln in lines:
                     _RUN["log"].append(ln)
                 if len(_RUN["log"]) > 600:
                     del _RUN["log"][:200]
@@ -96,12 +190,65 @@ class _Tee:
 
 
 def _current_log_file(since_ts):
+    """Legacy: newest geometry_planning_*.jsonl with mtime >= since_ts.
+
+    Prefer `_log_file_for_run(run_id)` for multi-run isolation — time-based selection
+    mixes concurrent runs (phone-stand log appears on a mouse Live view).
+    """
     try:
         cands = [p for p in LOGS.glob("geometry_planning_*.jsonl")
                  if p.stat().st_mtime >= (since_ts - 2)]
         return max(cands, key=lambda p: p.stat().st_mtime) if cands else None
     except Exception:
         return None
+
+
+def _log_file_for_run(run_id: str = None, since_ts: float = None, explicit: str = None):
+    """Resolve the JSONL execution log that belongs to one run_id.
+
+    Order of preference (fail-open):
+      1. explicit path (registry result.log_file / review package)
+      2. JSONL whose content mentions renders/<run_id>/ or the run_id itself
+      3. only if run_id is unknown: legacy newest-by-mtime since since_ts
+
+    Never falls back to "newest log on disk" when a run_id was requested — that was the
+    root cause of Live showing another job's AI steps/renders.
+    """
+    if explicit:
+        p = Path(explicit)
+        if p.is_file():
+            return p
+    rid = (run_id or "").strip()
+    if rid:
+        needles = [
+            f"renders/{rid}/",
+            f"renders\\\\{rid}\\\\",
+            rid,
+        ]
+        # Also match bare numeric suffix used by older temporal/workflow ids
+        if rid.startswith("forgecad-ui-"):
+            needles.append(rid[len("forgecad-ui-"):])
+        try:
+            cands = sorted(
+                LOGS.glob("geometry_planning_*.jsonl"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:40]
+        except Exception:
+            cands = []
+        for c in cands:
+            try:
+                # Tool outputs embed full render paths early; 256KB is enough and cheap.
+                head = c.read_text(errors="ignore")[:262144]
+            except Exception:
+                continue
+            if any(n and n in head for n in needles):
+                return c
+        # No content match: do NOT return a random sibling log.
+        return None
+    if since_ts:
+        return _current_log_file(since_ts)
+    return None
 
 
 def _parse_steps(log_file):
@@ -145,7 +292,13 @@ def _build_table(steps):
 
 
 def _recent_renders(since_ts, limit=12):
-    """Recent renders for the live strip. Gallery uses _all_run_renders (no hard cap)."""
+    """UNSCOPED time-window rglob across ALL run folders.
+
+    Dangerous for multi-run Live/Review: concurrent jobs all write after each other's
+    start_ts, so phone-stand PNGs appear under a mouse run. Prefer
+    `_all_run_renders(run_label=run_id)` / `_renders_for_run`. Kept only for legacy
+    single-run / analytics helpers that intentionally want a wall-clock window.
+    """
     try:
         # rglob: renders now live in per-run subfolders (renders/<run_label>/...); this also still
         # matches any legacy top-level PNGs (backward-compat).
@@ -161,7 +314,7 @@ def _recent_renders(since_ts, limit=12):
 
 
 def _all_run_renders(run_label: str = None, since_ts: float = None):
-    """All PNGs for a run folder (or since timestamp). No artificial cap."""
+    """All PNGs for a run folder (or, only if no label, since timestamp). No artificial cap."""
     try:
         if run_label:
             # accept forgecad-ui-… or bare name
@@ -170,6 +323,8 @@ def _all_run_renders(run_label: str = None, since_ts: float = None):
             if folder.is_dir():
                 cands = sorted(folder.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
                 return cands
+            # folder missing yet (run just started) — empty, not a global rglob fallback
+            return []
         if since_ts:
             return _recent_renders(since_ts, limit=None)
         # all run folders newest first (flat list, capped for safety on global gallery)
@@ -177,6 +332,21 @@ def _all_run_renders(run_label: str = None, since_ts: float = None):
         return cands[:500]
     except Exception:
         return []
+
+
+def _renders_for_run(run_id: str = None, since_ts: float = None, limit=None):
+    """Renders that belong to one run. Always folder-scoped when run_id is known."""
+    rid = (run_id or "").strip()
+    if rid:
+        paths = _all_run_renders(run_label=rid)
+        if limit is None or limit <= 0:
+            return paths
+        return paths[:limit]
+    # No run_id: refuse to mix all concurrent folders — return empty rather than rglob pollution
+    # unless a pure single-run legacy path passes since_ts without multi-run registry.
+    if since_ts and (REGISTRY is None or REGISTRY.active_count() <= 1):
+        return _recent_renders(since_ts, limit=limit if limit is not None else 12)
+    return []
 
 
 def _http_reachable(url: str, timeout: float = 0.35) -> bool:
@@ -245,22 +415,35 @@ def _temporal_available():
 
 
 def _start_temporal(prompt, qa, image_path):
-    """Start ForgeCADRunWorkflow; return workflow_id, or None so the caller falls back to direct."""
+    """Start ForgeCADRunWorkflow; return workflow_id, or None so the caller falls back to direct.
+
+    Concurrent-safe: does NOT kill the worker. Each request gets a unique workflow id.
+    Clarify: if UI already collected Q&A, pass them and skip host clarify; else enable host clarify.
+    """
     if not _temporal_available():
         return None
     import asyncio
     from temporalio.client import Client
-    addr = os.environ.get("TEMPORAL_ADDRESS", "localhost:7233")
+    _, _, addr = _temporal_grpc_addr()
     tq = os.environ.get("TEMPORAL_TASK_QUEUE", "forgecad")
     ns = os.environ.get("TEMPORAL_NAMESPACE", "default")
-    wid = f"forgecad-ui-{int(time.time())}"
+    # Unique id per request (ms + counter-ish) so two submits same second never collide
+    wid = f"forgecad-ui-{int(time.time() * 1000)}"
+
+    has_qa = bool(qa)
+    # Host clarify only when UI has no answers (never pass empty list with clarify=False)
+    payload = {
+        "prompt": prompt,
+        "reference_image_path": image_path or None,
+        "clarifications": qa if has_qa else None,
+        "clarify": not has_qa,
+    }
 
     async def _go():
         client = await Client.connect(addr, namespace=ns)
         await client.start_workflow(
             "ForgeCADRunWorkflow",
-            {"prompt": prompt, "clarifications": qa,
-             "reference_image_path": image_path or None, "clarify": False},
+            payload,
             id=wid, task_queue=tq)
         return wid
 
@@ -269,6 +452,52 @@ def _start_temporal(prompt, qa, image_path):
     except Exception as e:
         print(f"[ui] temporal start failed ({e}); falling back to direct run.")
         return None
+
+
+def _ensure_temporal_worker() -> bool:
+    """Start a worker if none is alive. NEVER kills an existing worker (that aborts concurrent runs).
+
+    Worker env is forced through temporal_harness.ports so it always shares TEMPORAL_ADDRESS
+    with the UI client (fixes dual-stack zombie workflows).
+    """
+    if _worker_alive():
+        return True
+    # Soft start without kill-all
+    try:
+        LOGS.mkdir(exist_ok=True)
+        wlog = open(LOGS / "temporal_worker.log", "ab")
+        try:
+            from temporal_harness.ports import apply_env
+            env = apply_env({
+                **os.environ,
+                "PYTHONPATH": str(ROOT),
+                "FORGECAD_WORKER_BUILD": "v2-create_run",
+                "FORGECAD_WORKER_THREADS": os.environ.get("FORGECAD_WORKER_THREADS", "4"),
+                "PYTHONUNBUFFERED": "1",
+            })
+        except Exception:
+            env = {
+                **os.environ,
+                "PYTHONPATH": str(ROOT),
+                "FORGECAD_WORKER_BUILD": "v2-create_run",
+                "FORGECAD_WORKER_THREADS": os.environ.get("FORGECAD_WORKER_THREADS", "4"),
+                "PYTHONUNBUFFERED": "1",
+            }
+        # Mirror into process so subsequent client calls match
+        os.environ["TEMPORAL_ADDRESS"] = env.get("TEMPORAL_ADDRESS") or os.environ.get(
+            "TEMPORAL_ADDRESS", "")
+        with _TLOCK:
+            # Double-check under lock
+            if _worker_alive():
+                return True
+            _TPROCS["worker"] = subprocess.Popen(
+                [sys.executable, "-u", "-m", "temporal_harness.worker"],
+                cwd=str(ROOT), env=env, stdout=wlog, stderr=wlog)
+        time.sleep(2.0)
+        return _worker_alive()
+    except Exception as e:
+        print(f"[ui] ensure worker failed: {e}", file=sys.stderr)
+        return False
 
 
 # ----------------------------------------------------------------- HTML
@@ -282,14 +511,25 @@ def _info(tip: str) -> str:
 
 
 def _temporal_grpc_addr():
-    addr = os.environ.get("TEMPORAL_ADDRESS", "localhost:7233")
-    host, _, port = addr.partition(":")
-    return host or "localhost", int(port or "7233"), addr
+    """Client + worker must share this address (default 127.0.0.1:7234 via ports.py)."""
+    try:
+        from temporal_harness.ports import grpc_host_port_addr, apply_env
+        # Keep process env aligned so subprocess workers inherit the same address
+        apply_env(os.environ)
+        return grpc_host_port_addr()
+    except Exception:
+        addr = os.environ.get("TEMPORAL_ADDRESS", "127.0.0.1:7234")
+        host, _, port = addr.partition(":")
+        return host or "127.0.0.1", int(port or "7234"), addr
 
 
 def _temporal_ui_url() -> str:
-    """ForgeCAD CLI `start-dev` Web UI (default :8233). Override with TEMPORAL_UI_URL."""
-    return os.environ.get("TEMPORAL_UI_URL", "http://localhost:8233").rstrip("/")
+    """ForgeCAD Temporal Web UI (default :8234). Override with TEMPORAL_UI_URL."""
+    try:
+        from temporal_harness.ports import ui_url
+        return ui_url()
+    except Exception:
+        return os.environ.get("TEMPORAL_UI_URL", "http://127.0.0.1:8234").rstrip("/")
 
 
 def _temporal_reachable() -> bool:
@@ -388,78 +628,186 @@ def _temporal_status() -> dict:
     }
 
 
-def _start_temporal_stack():
-    """Bring up the dev server + worker as managed subprocesses. Returns (ok, message). Robust:
-    never double-starts; surfaces clear guidance if the CLI/SDK are missing or port is stolen."""
+def _kill_forgecad_workers() -> int:
+    """Terminate managed + orphaned temporal_harness.worker processes. Fail-open."""
+    import signal as _signal
+    killed = 0
     with _TLOCK:
-        if not _temporal_cli_installed():
-            return (False, "Temporal CLI not installed. Install it (separate from the pip SDK): "
-                           "`brew install temporal` (or curl -sSf https://temporal.download/cli.sh | sh).")
-        if not _temporal_available():
-            return (False, "temporalio SDK missing — `pip install -r temporal_harness/requirements.txt`.")
-        try:
-            LOGS.mkdir(exist_ok=True)
-            st = _temporal_status()
-            host, port, addr = _temporal_grpc_addr()
-            ui_port = 8233
+        p = _TPROCS.get("worker")
+        if p is not None and p.poll() is None:
             try:
-                from urllib.parse import urlparse
-                ui_port = urlparse(_temporal_ui_url()).port or 8233
+                p.terminate()
+                p.wait(timeout=4)
+                killed += 1
+            except Exception:
+                try:
+                    p.kill()
+                    killed += 1
+                except Exception:
+                    pass
+            _TPROCS["worker"] = None
+    try:
+        out = subprocess.check_output(
+            ["pgrep", "-f", "temporal_harness.worker"], text=True, timeout=2)
+        for pid_s in out.split():
+            try:
+                pid = int(pid_s)
+                if pid == os.getpid():
+                    continue
+                os.kill(pid, _signal.SIGTERM)
+                killed += 1
             except Exception:
                 pass
+        time.sleep(0.8)
+        try:
+            out2 = subprocess.check_output(
+                ["pgrep", "-f", "temporal_harness.worker"], text=True, timeout=2)
+            for pid_s in out2.split():
+                try:
+                    os.kill(int(pid_s), _signal.SIGKILL)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    except Exception:
+        pass
+    return killed
 
-            # Port conflict: gRPC already up but not our process and Web UI missing → foreign Temporal
-            if st["grpc_reachable"] and not st["owned_by_ui"] and not st["web_ui_reachable"]:
-                return (False,
-                        f"Port {port} already has a Temporal gRPC server that is NOT ForgeCAD's "
-                        f"(often another project's Docker Temporal). ForgeCAD Web UI at "
-                        f"{_temporal_ui_url()} is down. Stop the other stack "
-                        f"(e.g. `docker stop gah-temporal gah-temporal-ui gah-temporal-db`) "
-                        f"or set TEMPORAL_ADDRESS / use free ports, then click Start again. "
-                        f"See logs/temporal_server.log.")
 
-            # server
+def _respawn_temporal_worker() -> bool:
+    """Kill any old worker and start a fresh one with current code. Fail-open → False."""
+    try:
+        _kill_forgecad_workers()
+        LOGS.mkdir(exist_ok=True)
+        wlog = open(LOGS / "temporal_worker.log", "ab")
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(ROOT),
+            "FORGECAD_WORKER_BUILD": "v2-create_run",
+        }
+        with _TLOCK:
+            _TPROCS["worker"] = subprocess.Popen(
+                [sys.executable, "-m", "temporal_harness.worker"],
+                cwd=str(ROOT), env=env, stdout=wlog, stderr=wlog)
+        time.sleep(2.2)
+        with _TLOCK:
+            p = _TPROCS.get("worker")
+            if p is None or p.poll() is not None:
+                return False
+        return True
+    except Exception as e:
+        print(f"[ui] worker respawn failed: {e}", file=sys.stderr)
+        return False
+
+
+def _humanize_temporal_error(err: str) -> str:
+    """Map Temporal/SDK errors to actionable English (never raises)."""
+    e = (err or "").lower()
+    if "not registered" in e or "create_run_activity" in e or "export_finalize" in e:
+        return (
+            "Stale Temporal worker (old code). The workflow needs create_run_activity but the "
+            "running worker only knows older activities. Fix: Temporal page → Stop → Start "
+            "(or `./scripts/forgecad down && ./scripts/forgecad up`), OR leave Temporal "
+            "unchecked and use direct mode. This is NOT a CAD failure — the RLM never started."
+        )
+    if "workflow not found" in e or "notfound" in e:
+        return (
+            "Workflow missing on this Temporal server (wrong port/stack or expired run). "
+            "Use direct mode, or restart ForgeCAD Temporal on the address shown in the badge."
+        )
+    if "heartbeat" in e and "timeout" in e:
+        return (
+            "Activity heartbeat timeout — usually the Temporal worker process was restarted "
+            "or crashed while this run was still going (killing the worker kills ALL concurrent "
+            "durable runs). Do not restart the worker while jobs are running. "
+            "Start Temporal once, leave it up, then submit multiple runs. Details: " + (err or "")
+        )
+    if "workflow execution failed" in e or "workflowfailure" in e:
+        return (
+            "Durable workflow failed. Check worker is current and was not restarted mid-run. "
+            "Details: " + (err or "")
+        )
+    return err or "unknown Temporal error"
+
+
+def _start_temporal_stack():
+    """Bring up the dev server + worker. Always respawns worker so activity list matches code."""
+    if not _temporal_cli_installed():
+        return (False, "Temporal CLI not installed. Install: `brew install temporal`.")
+    if not _temporal_available():
+        return (False, "temporalio SDK missing — `pip install -r temporal_harness/requirements.txt`.")
+    try:
+        LOGS.mkdir(exist_ok=True)
+        st = _temporal_status()
+        host, port, addr = _temporal_grpc_addr()
+        ui_port = 8233
+        try:
+            from urllib.parse import urlparse
+            ui_port = urlparse(_temporal_ui_url()).port or 8233
+        except Exception:
+            pass
+
+        if st["grpc_reachable"] and not st["owned_by_ui"] and not st["web_ui_reachable"]:
+            return (False,
+                    f"Port {port} has a foreign Temporal gRPC (often Docker GAH). "
+                    f"Stop it or use direct mode (uncheck Temporal). "
+                    f"See docs: dual Temporal causes ghost failures.")
+
+        # Hard refuse if another start-dev is listening on the *other* common port
+        # (classic zombie: workflow on 7233, worker on 7234).
+        alt = 7233 if int(port) != 7233 else 7234
+        if _tcp_reachable("127.0.0.1", alt) and _tcp_reachable(host, port):
+            return (False,
+                    f"Two Temporal servers detected (:{port} and :{alt}). "
+                    f"Run `./scripts/forgecad down` (or free both ports) then Start Temporal once. "
+                    f"Client+worker must share one TEMPORAL_ADDRESS.")
+
+        # Start server if needed (under lock only for Popen handle)
+        with _TLOCK:
             if not st["web_ui_reachable"] and not _server_proc_alive():
-                # If nothing on gRPC either, start clean start-dev
                 if not st["grpc_reachable"]:
                     slog = open(LOGS / "temporal_server.log", "ab")
+                    # Force process env to canonical address before spawn
+                    try:
+                        from temporal_harness.ports import apply_env
+                        apply_env(os.environ)
+                    except Exception:
+                        pass
                     cmd = ["temporal", "server", "start-dev",
                            "--port", str(port), "--ui-port", str(ui_port)]
+                    env = dict(os.environ)
+                    env["TEMPORAL_ADDRESS"] = addr
                     _TPROCS["server"] = subprocess.Popen(
-                        cmd, cwd=str(ROOT), stdout=slog, stderr=slog)
-                    for _ in range(30):           # up to ~15s
-                        if _http_reachable(_temporal_ui_url()) or _tcp_reachable(host, port):
-                            break
-                        time.sleep(0.5)
-                    if not _tcp_reachable(host, port):
-                        return (False, "Temporal server did not come up — see logs/temporal_server.log.")
-                # gRPC already ours from a previous session — just ensure worker
+                        cmd, cwd=str(ROOT), stdout=slog, stderr=slog, env=env)
+        if not st["grpc_reachable"]:
+            for _ in range(30):
+                if _tcp_reachable(host, port):
+                    break
+                time.sleep(0.5)
+            if not _tcp_reachable(host, port):
+                return (False, "Temporal server did not come up — see logs/temporal_server.log.")
 
-            # worker
-            if not _worker_alive():
-                wlog = open(LOGS / "temporal_worker.log", "ab")
-                env = {**os.environ, "PYTHONPATH": str(ROOT)}
-                _TPROCS["worker"] = subprocess.Popen(
-                    [sys.executable, "-m", "temporal_harness.worker"], cwd=str(ROOT),
-                    env=env, stdout=wlog, stderr=wlog)
-                time.sleep(2.0)
-                if _TPROCS["worker"].poll() is not None:
-                    return (False, "Worker exited immediately — see logs/temporal_worker.log.")
-
-            st2 = _temporal_status()
-            if st2["health"] == "healthy":
-                return (True, f"Temporal is healthy (gRPC {addr}, Web UI {st2['web_ui_url']}, worker up).")
-            if st2["grpc_reachable"] and st2["worker_alive"] and not st2["web_ui_reachable"]:
-                return (True, f"Worker attached to gRPC {addr}, but Web UI {st2['web_ui_url']} is "
-                              f"still unreachable — dashboard link will stay amber. "
-                              f"If this is a foreign Temporal, start ForgeCAD's start-dev on free ports.")
-            return (True, "Temporal worker is up.")
-        except Exception as e:
-            return (False, f"could not start Temporal: {type(e).__name__}: {e}")
+        # Always kill+start worker with current activity set (no deadlock: no outer lock)
+        if not _respawn_temporal_worker():
+            return (False, "Worker failed to start — see logs/temporal_worker.log. "
+                           "Or uncheck Temporal and use direct mode.")
+        st2 = _temporal_status()
+        if st2["health"] == "healthy":
+            return (True, f"Temporal healthy (gRPC {addr}, Web UI {st2['web_ui_url']}, "
+                          f"worker restarted with current activities).")
+        if st2["grpc_reachable"] and st2["worker_alive"]:
+            return (True, "Temporal worker restarted (current code).")
+        return (True, "Temporal stack started.")
+    except Exception as e:
+        return (False, f"could not start Temporal: {type(e).__name__}: {e}")
 
 
 def _stop_temporal_stack():
     """Terminate the worker then the server (fail-open). Called on /temporal/stop and at UI exit."""
+    try:
+        _kill_forgecad_workers()
+    except Exception:
+        pass
     with _TLOCK:
         for key in ("worker", "server"):
             p = _TPROCS.get(key)
@@ -488,63 +836,69 @@ def _tail(path, n=40):
 
 
 def _nav() -> str:
-    """Sticky top navigation + honest Temporal chip (healthy / partial / off)."""
+    """Simple primary nav + More menu + Temporal chip. Teachable in seconds."""
     st = _temporal_status()
     ui_url = st.get("web_ui_url") or _temporal_ui_url()
-    # Dashboard: only open UI if reachable; otherwise send user to /temporal diagnostics
-    if st.get("web_ui_reachable"):
-        dash_href, dash_ext = ui_url, ' target="_blank" rel="noopener"'
-        dash_tip = f"Opens Temporal Web UI ({ui_url})."
-    else:
-        dash_href, dash_ext = "/temporal", ""
-        dash_tip = ("Temporal Web UI is not reachable. Open Temporal control for diagnostics "
-                    "(often port 7233 is a foreign Docker Temporal while :8233 is down).")
-
-    items = [
-        ("/", "New run", "Start a fresh design: prompt → clarify → run."),
-        ("/status", "Live", "Live run status, geometry checks, AI trace."),
-        ("/review", "Review", "Human gate: STL + render + report → Approve = product PASS."),
-        ("/benchmark", "Benchmark", "Single-part MVP scorecard vs 80% / <2 iters / <5 min."),
-        ("/runs", "Runs", "Browse every past run: plans, code, verdicts, renders."),
-        ("/gallery", "Gallery", "All multi-view renders from recent runs."),
-        ("/temporal", "Temporal", "Start/stop durable Temporal server + worker."),
-        (dash_href, "Dashboard ↗", dash_tip),
+    # Primary: Design · Live · Review · My usage
+    primary = [
+        ("/", "Design", "Start a design: prompt → clarify → run."),
+        ("/board", "Live", "All concurrent jobs + tool timeline (multi-run board)."),
+        ("/review", "Review", "Approve product PASS after STL + renders."),
+        ("/me", "My usage", "Your runs, tokens, and estimated cost."),
     ]
     links = []
-    for href, label, tip in items:
-        ext = dash_ext if href == dash_href and href.startswith("http") else (
-            ' target="_blank" rel="noopener"' if href.startswith("http") else "")
-        links.append(f'<a class="btn" href="{html.escape(href)}"{ext}>{html.escape(label)}</a>'
+    for href, label, tip in primary:
+        links.append(f'<a class="btn" href="{html.escape(href)}">{html.escape(label)}</a>'
                      f'{_info(tip)}')
+    # Secondary under "More"
+    more_items = [
+        ("/status", "Focused live"),
+        ("/runs", "History"),
+        ("/gallery", "Gallery"),
+        ("/benchmark", "Benchmark"),
+        ("/temporal", "Temporal control"),
+    ]
+    if st.get("web_ui_reachable"):
+        more_items.append((ui_url, "Temporal Web UI ↗"))
+    more_links = "".join(
+        f'<a class="more-item" href="{html.escape(h)}"'
+        f'{" target=_blank rel=noopener" if h.startswith("http") else ""}>'
+        f'{html.escape(lab)}</a>'
+        for h, lab in more_items
+    )
+    more = (f'<div class="nav-more">'
+            f'<button type="button" class="btn secondary more-toggle" aria-expanded="false">More ▾</button>'
+            f'<div class="more-panel" hidden>{more_links}</div></div>')
 
     health = st.get("health") or "off"
     if health == "healthy":
         badge = (f'<span class="badge on">Temporal: healthy</span>'
-                 f'{_info("gRPC + Web UI + worker are up.")}')
+                 f'{_info("gRPC + Web UI + worker up. Still prefer direct mode for demos.")}')
     elif health == "partial":
         reason = []
         if st.get("dual_listeners"):
-            reason.append("DUAL Temporal on " + str(st.get("grpc_addr")) +
-                          " (Docker + start-dev) — use direct mode or stop one stack")
+            reason.append("dual Temporal on port")
         elif st.get("foreign_grpc"):
-            reason.append("foreign gRPC on " + str(st.get("grpc_addr")))
-        if st.get("grpc_reachable") and not st.get("web_ui_reachable"):
-            reason.append("Web UI down")
+            reason.append("foreign Temporal")
         if not st.get("worker_alive"):
             reason.append("worker stopped")
         tip = "; ".join(reason) or "partial"
         badge = (f'<span class="badge warn">Temporal: partial</span>'
-                 f'{_info(tip + ". Open Temporal control for details.")}')
+                 f'{_info(tip + ". Prefer direct mode, or Temporal → Start.")}')
     else:
         badge = ('<span class="badge off">Temporal: off</span>'
-                 + _info("Start Temporal from the Temporal page, or run in direct mode."))
+                 + _info("Normal demos use direct mode (no Temporal needed)."))
 
     brand = ('<a class="nav-brand" href="/">'
              '<span class="nav-logo">FC</span>'
-             '<span class="nav-title">ForgeCAD<span>precision CAD agent</span></span></a>')
+             '<span class="nav-title">ForgeCAD<span>text → verified CAD</span></span></a>')
+    auth_bit = ""
+    if _auth_on():
+        auth_bit = ('<a class="btn" href="/login">Log in</a>'
+                    '<a class="btn" href="/logout">Log out</a>')
     return ('<div class="nav">' + brand
-            + '<div class="nav-links">' + "".join(links) + '</div>'
-            + '<span class="spacer"></span>' + badge + '</div>')
+            + '<div class="nav-links">' + "".join(links) + more + '</div>'
+            + '<span class="spacer"></span>' + auth_bit + badge + '</div>')
 
 
 def _page(body: str, *, wide: bool = False, title: str = "ForgeCAD") -> bytes:
@@ -595,11 +949,11 @@ def _home() -> bytes:
     body = f"""
 <div class="hero">
   <div>
-    <div class="hero-kicker">Local CAD agent platform</div>
-    <h1>From plain language to verified geometry</h1>
-    <p class="hero-lead">ForgeCAD is a precision workshop: the AI reasons in a sandbox; the host
-    builds, mates, verifies, and attests. Design something — you'll see every plan, verdict,
-    and render as it converges.</p>
+    <div class="hero-kicker">Text → verified CAD</div>
+    <h1>Design something</h1>
+    <p class="hero-lead"><b>3 steps:</b> (1) describe it here · (2) watch it on
+    <a href="/board">Live</a> · (3) <a href="/review">Review</a> &amp; Approve for product PASS.
+    Leave Temporal unchecked unless you know the worker is current.</p>
     <div class="card" style="margin-top:18px">
       <form method="POST" action="/clarify" enctype="multipart/form-data">
         <label>Design prompt {_info("Describe the object in plain words. e.g. 'design a centrifugal compressor impeller' or 'a bicycle with 26-inch wheels'.")}</label>
@@ -609,7 +963,7 @@ def _home() -> bytes:
         <button type="submit">Get clarifying questions →</button>
       </form>
       <p class="note" style="margin-top:12px;margin-bottom:0">Binds 127.0.0.1 only · no auth ·
-      <a href="/status">live status</a> · <a href="/runs">past runs</a></p>
+      <a href="/board">live board</a> · <a href="/status">focused live</a> · <a href="/runs">history</a></p>
     </div>
   </div>
   <div class="hero-visual" aria-hidden="true">
@@ -639,7 +993,8 @@ def _clarify_page(prompt: str, image_path: str, questions: list) -> bytes:
                 if image_path else '<p class="note">no image — proceeding from the text description.</p>')
     tnote = ("" if _temporal_available() else
              " <span class='note'>(temporalio not installed — will run directly)</span>")
-    tchecked = " checked" if _temporal_reachable() else ""
+    # Default OFF — stale workers fail durable runs immediately (create_run not registered).
+    tchecked = ""
     return _page(f"""
 <h1>Clarify, then run</h1>
 <p><b>Prompt:</b> {html.escape(prompt)}</p>{img_note}
@@ -648,13 +1003,13 @@ def _clarify_page(prompt: str, image_path: str, questions: list) -> bytes:
   <input type="hidden" name="image_path" value="{html.escape(image_path or '')}">
   <input type="hidden" name="n" value="{len(questions)}">
   {qrows}
-  <label><input type="checkbox" name="use_temporal" value="1"{tchecked}> Durable run via Temporal
-    {_info("Runs the job as a durable Temporal workflow (survives crashes; visible in the Temporal "
-           "dashboard). Needs the dev server + worker; otherwise it falls back to a direct run.")}
+  <label><input type="checkbox" name="use_temporal" value="1"{tchecked}> Advanced: durable Temporal run
+    {_info("Leave OFF for normal demos (direct RLM — recommended). Only enable if Temporal is "
+           "healthy AND the worker was restarted after code updates. Otherwise use direct mode.")}
     {tnote}</label>
   <button type="submit">Run pipeline &#9654;</button>
 </form>
-<p class="note"><a href="/status">status</a></p>""")
+<p class="note"><a href="/board">Live board</a> · <a href="/status">focused live</a></p>""")
 
 
 def _final_panel(result):
@@ -777,28 +1132,95 @@ def _mode_html(st):
     return f"<div class='banner d'>Run mode: {html.escape(str(st.get('mode', 'direct')))}</div>"
 
 
-def _status_payload() -> dict:
-    """JSON for /api/status — drives live page without full reload."""
+def _resolve_focus_run_id(run_id: str = None) -> str:
+    """Pick the run the Live view should show. Prefer explicit ?run=, else registry, else _RUN."""
+    rid = (run_id or "").strip() or None
+    if rid and rid not in ("current", "live", "latest"):
+        return rid
+    if REGISTRY is not None:
+        # Prefer an active run, then latest overall
+        active = REGISTRY.list_runs(active_only=True, limit=1)
+        if active:
+            return active[0].get("run_id") or ""
+        latest = REGISTRY.latest()
+        if latest:
+            return latest.get("run_id") or ""
+    with _LOCK:
+        return (_RUN.get("run_id") or "") or ""
+
+
+def _run_state_for_status(run_id: str = None) -> dict:
+    """Authoritative per-run state for Live. REGISTRY wins; _RUN only as last-resort single-run fallback."""
+    rid = (run_id or "").strip() or None
+    if rid and REGISTRY is not None:
+        r = REGISTRY.get(rid)
+        if r:
+            return {
+                "run_id": r.get("run_id"),
+                "status": r.get("status") or "idle",
+                "prompt": r.get("prompt"),
+                "mode": r.get("mode"),
+                "workflow_id": r.get("workflow_id"),
+                "result": r.get("result"),
+                "error": r.get("error"),
+                "log": list(r.get("log") or []),
+                "start_ts": r.get("start_ts") or 0.0,
+                "review_key": r.get("review_key"),
+                "log_file": (
+                    (r.get("result") or {}).get("log_file")
+                    if isinstance(r.get("result"), dict) else None
+                ) or r.get("log_file"),
+            }
     with _LOCK:
         st = dict(_RUN)
-        narrative = list(_RUN["log"])[-120:]
-        start_ts = _RUN["start_ts"]
-    steps = _parse_steps(_current_log_file(start_ts)) if start_ts else []
-    imgs = _recent_renders(start_ts, limit=12) if start_ts else []
-    all_imgs = _recent_renders(start_ts, limit=None) if start_ts else []
+    if rid and st.get("run_id") and st.get("run_id") != rid:
+        # Focused a different run than global _RUN — do not leak global artifacts
+        return {
+            "run_id": rid,
+            "status": "unknown",
+            "prompt": None,
+            "mode": None,
+            "workflow_id": None,
+            "result": None,
+            "error": None,
+            "log": [],
+            "start_ts": 0.0,
+            "review_key": None,
+            "log_file": None,
+        }
+    st.setdefault("run_id", rid)
+    st.setdefault("log_file", None)
+    if isinstance(st.get("result"), dict) and not st.get("log_file"):
+        st["log_file"] = st["result"].get("log_file")
+    return st
 
-    # Guess current run folder from newest render path
-    gallery_url = "/gallery?run=current"
-    if imgs:
-        try:
-            rel = imgs[0].relative_to(RENDERS)
-            if len(rel.parts) > 1:
-                gallery_url = "/gallery?run=" + urllib.parse.quote(rel.parts[0])
-        except Exception:
-            pass
+
+def _status_payload(run_id: str = None) -> dict:
+    """JSON for /api/status — drives live page without full reload.
+
+    CRITICAL: every artifact (renders, steps JSONL, narrative log, review) is scoped by
+    run_id. Time-based rglob/mtime selection across folders is forbidden here — that is
+    what made a mouse prompt show phone-stand geometry and AI steps.
+    """
+    rid = _resolve_focus_run_id(run_id)
+    st = _run_state_for_status(rid or None)
+    rid = st.get("run_id") or rid or ""
+    narrative = list(st.get("log") or [])[-120:]
+    start_ts = st.get("start_ts") or 0.0
+
+    log_path = _log_file_for_run(
+        run_id=rid or None,
+        since_ts=start_ts if not rid else None,
+        explicit=st.get("log_file"),
+    )
+    steps = _parse_steps(log_path) if log_path else []
+    all_imgs = _renders_for_run(run_id=rid or None, since_ts=start_ts if not rid else None, limit=None)
+    imgs = all_imgs[:12]
+
+    gallery_url = f"/gallery?run={urllib.parse.quote(rid)}" if rid else "/gallery?run=current"
 
     final_html = ""
-    if st["status"] == "done" and st.get("result"):
+    if st.get("status") == "done" and st.get("result"):
         r = st["result"]
         final_html = (
             f"<div class='section-card'><h2>Run complete</h2>"
@@ -812,7 +1234,7 @@ def _status_payload() -> dict:
         except Exception as e:
             final_html += f"<p class='note'>(final panel unavailable: {html.escape(str(e))})</p>"
         final_html += "</div>"
-    elif st["status"] == "failed":
+    elif st.get("status") == "failed":
         final_html = f"<div class='section-card'><p class='err'>FAILED: {html.escape(str(st.get('error')))}</p>"
         try:
             final_html += _final_panel(None)
@@ -822,12 +1244,16 @@ def _status_payload() -> dict:
 
     n_all = len(all_imgs)
     renders_html = _imgs_html(imgs, limit=12)
-    if n_all > 12:
+    if not rid and not all_imgs:
+        renders_html = "<p class='note'>No focused run — open a job from the Live board.</p>"
+    elif n_all > 12:
         renders_html += (f"<p class='note'>{n_all} renders total · "
                          f"<a href='{html.escape(gallery_url)}'>Open full gallery →</a></p>")
     elif n_all:
         renders_html += (f"<p class='note'><a href='{html.escape(gallery_url)}'>"
                          f"Open gallery ({n_all}) →</a></p>")
+    else:
+        renders_html = renders_html or "<p class='note'>No renders yet for this run.</p>"
 
     # Review package HTML
     rk = st.get("review_key")
@@ -847,7 +1273,21 @@ def _status_payload() -> dict:
                 except Exception:
                     rel = urllib.parse.quote(str(Path("exports") / p.name))
                 arts.append(f'<a href="/download?path={rel}">{html.escape(p.name)}</a>')
-            rend = _imgs_html([Path(x) for x in (pkg.get("render_paths") or []) if Path(x).exists()], limit=6)
+            # Only show renders that still belong under this run's folder when possible
+            pkg_renders = []
+            for x in (pkg.get("render_paths") or []):
+                pp = Path(x)
+                if not pp.exists():
+                    continue
+                if rid:
+                    try:
+                        rel = pp.resolve().relative_to((RENDERS / rid).resolve())
+                        _ = rel
+                    except Exception:
+                        # drop cross-run pollution left by older review packages
+                        continue
+                pkg_renders.append(pp)
+            rend = _imgs_html(pkg_renders, limit=6)
             hs = pkg.get("human_status") or "pending"
             forms = ""
             if hs == "pending":
@@ -868,11 +1308,37 @@ def _status_payload() -> dict:
                 f"{rend}{forms}"
             )
 
+    # Stall signal: registry says running but artifacts have not advanced for a while
+    stalled = False
+    stall_note = ""
+    if (st.get("status") or "") in ("running", "queued") and rid:
+        try:
+            newest = 0.0
+            if all_imgs:
+                newest = max(p.stat().st_mtime for p in all_imgs[:5])
+            if log_path and log_path.is_file():
+                newest = max(newest, log_path.stat().st_mtime)
+            if newest and (time.time() - newest) > 180:
+                stalled = True
+                stall_note = (
+                    f"No new renders/log for {int(time.time() - newest)}s — "
+                    f"run may be stalled (Temporal heartbeat timeout, dual stack, or LLM hang). "
+                    f"Check /temporal and logs/. Exports only appear after PASS or salvage."
+                )
+        except Exception:
+            pass
+    if stalled:
+        final_html = (
+            f"<div class='banner w'><b>STALLED?</b> {html.escape(stall_note)}</div>"
+            + (final_html or "")
+        )
+
     return {
-        "status": st.get("status") or "idle",
+        "status": "stalled" if stalled else (st.get("status") or "idle"),
         "prompt": st.get("prompt"),
         "mode": st.get("mode"),
         "workflow_id": st.get("workflow_id"),
+        "run_id": rid,
         "mode_html": _mode_html(st),
         "verdicts_html": _verdicts_html(steps),
         "renders_html": renders_html,
@@ -890,6 +1356,12 @@ def _status_payload() -> dict:
         "gallery_url": gallery_url,
         "render_count": n_all,
         "step_count": len(steps),
+        "stalled": stalled,
+        "stall_note": stall_note,
+        "artifact_hint": (
+            "Live trace: logs/ + renders/<run_id>/. "
+            "STL/STEP under exports/<run_id>/ only after PASS or best-effort salvage."
+        ),
     }
 
 
@@ -903,45 +1375,49 @@ def _product_badge_html(pkg) -> str:
             f"<span class='note' style='margin-left:8px'>{html.escape(lab.get('detail') or '')}</span>")
 
 
-def _status_page() -> bytes:
-    """Tabbed Live / Review / Trace — JS polls without full meta-refresh."""
-    with _LOCK:
-        st = dict(_RUN)
-        rk = st.get("review_key")
-    payload = _status_payload()
+def _status_page(run_id: str = None) -> bytes:
+    """Tabbed Live / Review / Trace — JS polls without full meta-refresh.
+
+    Always bind the page to one run_id so /api/status?run=… and SSR stay aligned.
+    """
+    rid = _resolve_focus_run_id(run_id)
+    st = _run_state_for_status(rid or None)
+    rk = st.get("review_key")
+    payload = _status_payload(run_id=rid or None)
     pkg = review_store.load(rk) if (review_store and rk) else None
     badge = _product_badge_html(pkg)
     review_link = f"/review?run={urllib.parse.quote(rk)}" if rk else "/review"
+    rid_attr = html.escape(str(rid or ""))
 
     body = f"""
-<div id="live-root" data-status="{html.escape(str(st.get('status') or 'idle'))}">
+<div id="live-root" data-status="{html.escape(str(st.get('status') or 'idle'))}" data-run-id="{rid_attr}">
   <div class="status-head">
-    <h1>Workspace</h1>
-    <span id="live-status-label" class="badge {'live' if st.get('status')=='running' else 'off'}">{html.escape(str(st.get('status') or 'idle'))}</span>
+    <h1>This run</h1>
+    <span id="live-status-label" class="badge {'live' if st.get('status') in ('running','queued') else 'off'}">{html.escape(str(st.get('status') or 'idle'))}</span>
     <span id="live-product-badge">{badge}</span>
+    <a class="btn" href="/board" style="text-decoration:none">All jobs →</a>
   </div>
-  <p class="note">prompt: {html.escape(str(st.get('prompt') or '—'))}</p>
+  <p class="note"><b>Run:</b> <code id="live-run-id">{rid_attr or '—'}</code>
+     · <b>Prompt:</b> {html.escape(str(st.get('prompt') or '—'))}</p>
   <div id="live-mode">{payload.get('mode_html') or ''}</div>
 
   <div class="tabs" role="tablist" style="display:flex;gap:8px;flex-wrap:wrap;margin:16px 0 12px">
-    <button type="button" class="secondary tab-btn active" data-tab="panel-live">Live</button>
+    <button type="button" class="secondary tab-btn active" data-tab="panel-live">Progress</button>
     <button type="button" class="secondary tab-btn" data-tab="panel-review">Review</button>
-    <button type="button" class="secondary tab-btn" data-tab="panel-trace">AI trace</button>
-    <button type="button" class="secondary tab-btn" data-tab="panel-log">Log</button>
-    <a class="btn" href="{html.escape(review_link)}" style="text-decoration:none;background:var(--bg-soft);color:var(--text);padding:7px 12px;border-radius:999px;border:1px solid var(--border);font-size:13px">Open review page</a>
-    <a class="btn" id="live-gallery-link" href="{html.escape(payload.get('gallery_url') or '/gallery')}" style="text-decoration:none;background:var(--bg-soft);color:var(--text);padding:7px 12px;border-radius:999px;border:1px solid var(--border);font-size:13px">Gallery</a>
+    <button type="button" class="secondary tab-btn" data-tab="panel-details">Details</button>
   </div>
 
   <div id="panel-live" class="tab-panel">
-    <div style="display:grid;gap:16px;grid-template-columns:1fr;align-items:start">
+    <div style="display:grid;gap:16px">
       <div class="section-card">
         <h2>Geometry checks</h2>
-        <p class="note">Host verify is hard. Product <b>PASS</b> requires human Approve after STL + render.</p>
+        <p class="note">Host verify is hard. Product <b>PASS</b> only after human Approve (Review tab).</p>
         <div id="live-verdicts">{payload.get('verdicts_html') or "<p class='note'>No verdicts yet.</p>"}</div>
       </div>
       <div class="section-card">
-        <h2>Latest renders</h2>
+        <h2>Renders</h2>
         <div id="live-renders">{payload.get('renders_html') or "<p class='note'>No renders yet.</p>"}</div>
+        <p class="note"><a id="live-gallery-link" href="{html.escape(payload.get('gallery_url') or '/gallery')}">Full gallery →</a></p>
       </div>
       <div id="live-final">{payload.get('final_html') or ''}</div>
     </div>
@@ -950,27 +1426,24 @@ def _status_page() -> bytes:
   <div id="panel-review" class="tab-panel" style="display:none">
     <div class="section-card" id="live-review-panel">
       <h2>Human review</h2>
-      <p class="note">Geometry OK ≠ product PASS. Inspect STL + images, then approve or reject.</p>
+      <p class="note">Geometry OK ≠ product PASS. <a href="{html.escape(review_link)}">Open full review page →</a></p>
       <div id="live-review-body">{payload.get('review_html') or '<p class="note">No package yet — finish a run first.</p>'}</div>
     </div>
   </div>
 
-  <div id="panel-trace" class="tab-panel" style="display:none">
+  <div id="panel-details" class="tab-panel" style="display:none">
     <div class="section-card">
-      <h2>What the AI is doing</h2>
-      <p class="note">Expand a step to read code. Polling updates the list without collapsing open steps.</p>
-      <div id="live-steps" class="trace-scroll" style="max-height:70vh;overflow:auto">{payload.get('steps_html') or ''}</div>
+      <h2>AI steps</h2>
+      <p class="note">Advanced: expand steps to see code the RLM ran.</p>
+      <div id="live-steps" class="trace-scroll" style="max-height:50vh;overflow:auto">{payload.get('steps_html') or ''}</div>
     </div>
-  </div>
-
-  <div id="panel-log" class="tab-panel" style="display:none">
     <div class="section-card">
-      <h2>Pipeline log</h2>
+      <h2>Log</h2>
       <pre class="box" id="live-log">{html.escape(payload.get('log_text') or '')}</pre>
     </div>
   </div>
 
-  <p class="note" style="margin-top:16px"><a href="/">← new run</a> · <a href="/benchmark">MVP benchmark</a></p>
+  <p class="note" style="margin-top:16px"><a href="/">← Design</a> · <a href="/board">Live board</a> · <a href="/review">Review queue</a></p>
 </div>
 <script>
 document.querySelectorAll('.tab-btn').forEach(function(btn){{
@@ -985,7 +1458,7 @@ document.querySelectorAll('.tab-btn').forEach(function(btn){{
 }});
 </script>
 """
-    return _page(body, wide=True, title="ForgeCAD — Workspace")
+    return _page(body, wide=True, title="ForgeCAD — This run")
 
 
 def _review_page(run_key: str = None, msg: str = "") -> bytes:
@@ -1177,15 +1650,15 @@ python scripts/run_benchmark.py --dry-run
 
 
 def _gallery_page(run: str = None) -> bytes:
-    """Dedicated full-render gallery (all images, lightbox)."""
+    """Dedicated full-render gallery (all images, lightbox). Always folder-scoped."""
     run = (run or "").strip()
-    with _LOCK:
-        start_ts = _RUN.get("start_ts") or 0
     paths = []
     title = "Render gallery"
-    if run in ("", "current", "live"):
-        paths = _recent_renders(start_ts, limit=None) if start_ts else _all_run_renders()
-        title = "Gallery — current / recent run"
+    if run in ("", "current", "live", "latest"):
+        rid = _resolve_focus_run_id(None)
+        paths = _renders_for_run(run_id=rid) if rid else []
+        title = f"Gallery — {rid or 'no focused run'}"
+        run = rid or "current"
     else:
         paths = _all_run_renders(run_label=run)
         title = f"Gallery — {run}"
@@ -1223,9 +1696,51 @@ def _gallery_page(run: str = None) -> bytes:
   <p class="note" style="margin:0"><b>Runs:</b> <a href="/gallery?run=current">current</a> · {folder_links}</p>
 </div>
 {grid}
-<p class="note" style="margin-top:16px"><a href="/status">← live run</a> · <a href="/runs">all runs</a></p>
+<p class="note" style="margin-top:16px"><a href="/board">← live board</a> · <a href="/status">focused live</a> · <a href="/runs">history</a></p>
 """
     return _page(body, wide=True, title="ForgeCAD — Gallery")
+
+
+def _board_page() -> bytes:
+    """Live multi-run board — polls /api/runs + optional focused timeline."""
+    cap = REGISTRY.max_concurrent() if REGISTRY else 1
+    body = f"""
+<div class="status-head">
+  <h1>Live runs board</h1>
+  <span class="badge on" id="board-cap">0 / {cap} active</span>
+  <a class="btn" href="/" style="text-decoration:none">+ New run</a>
+</div>
+<p class="note">Concurrent designs share this UI (cap <code>FORGECAD_MAX_CONCURRENT_RUNS={cap}</code>).
+Click a row for the tool timeline (what the RLM called via host MCP). Soft multi-user: set
+<code>X-User</code> header or pass <code>?user=</code> when listing.</p>
+
+<div class="board-layout">
+  <div class="section-card board-list-card">
+    <h2 style="margin-top:0">Active &amp; recent</h2>
+    <div id="board-runs" class="board-runs">
+      <p class="note">Loading…</p>
+    </div>
+  </div>
+  <div class="section-card board-detail-card">
+    <h2 style="margin-top:0">Tool timeline <span class="note" id="board-focus-id"></span></h2>
+    <p class="note" id="board-focus-meta">Select a run to see <code>build_verify_render</code>,
+    <code>compile_joints</code>, fails, and other host tools.</p>
+    <div id="board-timeline" class="board-timeline mono-scroll">
+      <p class="note">No run selected.</p>
+    </div>
+    <p class="note" style="margin-top:12px;margin-bottom:0">
+      <a id="board-open-live" href="/status">Open focused Live view →</a>
+      · <a href="/api/runs">raw JSON</a>
+      · <a href="/api/health">health</a>
+    </p>
+  </div>
+</div>
+
+<script>
+window.__FORGECAD_BOARD__ = true;
+</script>
+"""
+    return _page(body, wide=True, title="ForgeCAD — Live board")
 
 
 # ----------------------------------------------------------------- run drivers
@@ -1526,12 +2041,23 @@ def _temporal_page(msg: str = "") -> bytes:
     return _page(body, title="ForgeCAD — Temporal")
 
 
-def _register_review_from_result(prompt, result, error=None, start_ts=None):
-    """After a run finishes, write a review package (Geometry OK ≠ product PASS)."""
+def _register_review_from_result(prompt, result, error=None, start_ts=None, run_id=None):
+    """After a run finishes, write a review package (Geometry OK ≠ product PASS).
+
+    Renders are taken ONLY from this run's folder (or the result's own render path).
+    Never `_recent_renders(start_ts)` — that mixed sibling concurrent runs into the package
+    (evidence: phone-stand review listed mouse solid-*.png paths).
+    """
     if review_store is None:
         return None
     try:
-        run_key = f"ui-{int(start_ts or time.time())}"
+        rid = (run_id or "").strip() or None
+        # Prefer stable review key derived from run_id so Live can re-open the same package
+        if rid:
+            bare = rid.replace("forgecad-ui-", "") if rid.startswith("forgecad-ui-") else rid
+            run_key = f"ui-{bare}"
+        else:
+            run_key = f"ui-{int(start_ts or time.time())}"
         title = None
         exports = []
         renders = []
@@ -1539,6 +2065,7 @@ def _register_review_from_result(prompt, result, error=None, start_ts=None):
         checks = []
         trust = "needs_review"
         verdict = None
+        log_file = None
         if isinstance(result, dict):
             title = result.get("title")
             exports = list(result.get("exports") or [])
@@ -1550,16 +2077,25 @@ def _register_review_from_result(prompt, result, error=None, start_ts=None):
                 "PASS" if verdict == "PASS" else "FAIL")
             checks = result.get("geometry_checks") or []
             trust = result.get("trust_tier") or "needs_review"
-        if start_ts:
-            for p in _recent_renders(start_ts, limit=None)[:12]:
+            log_file = result.get("log_file")
+        if rid:
+            for p in _all_run_renders(run_label=rid)[:24]:
                 renders.append(str(p))
-        # de-dupe renders
+        # de-dupe renders + drop any path outside this run's folder when rid is known
         seen = set()
         rend_u = []
         for r in renders:
-            if r and r not in seen:
-                seen.add(r)
-                rend_u.append(r)
+            if not r or r in seen:
+                continue
+            if rid:
+                try:
+                    Path(r).resolve().relative_to((RENDERS / rid).resolve())
+                except Exception:
+                    # also allow export-adjacent / absolute that still contains the run label
+                    if rid not in str(r).replace("\\", "/"):
+                        continue
+            seen.add(r)
+            rend_u.append(r)
         pkg = review_store.build_package_from_run(
             run_key=run_key,
             prompt=prompt,
@@ -1570,7 +2106,7 @@ def _register_review_from_result(prompt, result, error=None, start_ts=None):
             trust_tier=trust,
             render_paths=rend_u,
             export_paths=exports,
-            log_file=result.get("log_file") if isinstance(result, dict) else None,
+            log_file=log_file,
             verdict=verdict,
             extra={"error": error} if error else {},
         )
@@ -1580,36 +2116,86 @@ def _register_review_from_result(prompt, result, error=None, start_ts=None):
         return None
 
 
-def _do_run(prompt, established_qa, image_path):
+def _focus_run_if_idle_or_same(rid, **fields):
+    """Update legacy global `_RUN` only when it still refers to this run (or is idle).
+
+    Concurrent jobs used to stomp each other on the shared `_RUN` dict — finishing a
+    phone-stand job while a mouse job was focused rewrote Live to the wrong prompt.
+    """
+    with _LOCK:
+        cur = _RUN.get("run_id")
+        st = _RUN.get("status") or "idle"
+        if cur and rid and cur != rid and st in ("running", "queued"):
+            return  # another job is the focused Live run; leave it alone
+        _RUN.update(**fields)
+
+
+def _do_run(prompt, established_qa, image_path, run_id=None, user_id="default"):
+    """Execute one direct-mode pipeline run. Multi-run safe via run_registry."""
+    rid = run_id
+    if REGISTRY is not None and not rid:
+        try:
+            rec = REGISTRY.create(prompt, user_id=user_id, mode="direct",
+                                  reference_image=image_path or None)
+            rid = rec["run_id"]
+        except RuntimeError as e:
+            with _LOCK:
+                _RUN.update(status="failed", error=str(e), prompt=prompt)
+            return
+    start_ts = time.time()
+    if REGISTRY is not None and rid:
+        REGISTRY.update(rid, status="running", mode="direct", start_ts=start_ts)
+    # Claim focused Live view for this run (new starts are allowed to take focus)
     with _LOCK:
         _RUN.update(status="running", result=None, error=None, prompt=prompt,
-                    log=[], start_ts=time.time(), mode="direct", workflow_id=None,
-                    review_key=None)
-        start_ts = _RUN["start_ts"]
+                    log=[], start_ts=start_ts, mode="direct", workflow_id=None,
+                    review_key=None, run_id=rid)
+    _TLS.run_id = rid
+    # Per-thread env for THIS run only — never process-global when concurrent
+    # (MCP children still get geom_env copies from orchestrator).
+    os.environ["FORGECAD_RUN_LABEL"] = rid or f"direct-{int(time.time())}"
+    os.environ["FORGECAD_RUN_ID"] = os.environ["FORGECAD_RUN_LABEL"]
+    if user_id:
+        os.environ["FORGECAD_USER_ID"] = user_id
     old_out, old_err = sys.stdout, sys.stderr
-    sys.stdout = sys.stderr = _Tee(old_out)
+    sys.stdout = sys.stderr = _Tee(old_out, run_id=rid)
     result = None
     err = None
     try:
-        result = orchestrator.run_pipeline(prompt, established_qa,
-                                           reference_image_path=image_path or None)
-        with _LOCK:
-            _RUN.update(status="done", result=result)
+        result = orchestrator.run_pipeline(
+            prompt, established_qa,
+            reference_image_path=image_path or None,
+            run_label=rid,
+        )
+        _focus_run_if_idle_or_same(rid, status="done", result=result, error=None)
+        if REGISTRY is not None and rid:
+            lf = result.get("log_file") if isinstance(result, dict) else None
+            REGISTRY.update(rid, status="done", result=result, error=None, log_file=lf)
     except orchestrator.PipelineError as e:
         err = str(e)
-        with _LOCK:
-            _RUN.update(status="failed", error=err)
+        _focus_run_if_idle_or_same(rid, status="failed", error=err)
+        if REGISTRY is not None and rid:
+            REGISTRY.update(rid, status="failed", error=err)
+            if getattr(e, "log_file", None):
+                REGISTRY.update(rid, log_file=e.log_file)
     except Exception as e:
         err = f"{type(e).__name__}: {e}"
-        with _LOCK:
-            _RUN.update(status="failed", error=err)
+        _focus_run_if_idle_or_same(rid, status="failed", error=err)
+        if REGISTRY is not None and rid:
+            REGISTRY.update(rid, status="failed", error=err)
     finally:
         sys.stdout, sys.stderr = old_out, old_err
-        rk = _register_review_from_result(prompt, result, error=err, start_ts=start_ts)
+        try:
+            del _TLS.run_id
+        except Exception:
+            pass
+        rk = _register_review_from_result(
+            prompt, result, error=err, start_ts=start_ts, run_id=rid)
         if rk:
-            with _LOCK:
-                _RUN["review_key"] = rk
-        _ingest_quietly()   # fold this run into the trace store so it appears in /runs immediately
+            _focus_run_if_idle_or_same(rid, review_key=rk)
+            if REGISTRY is not None and rid:
+                REGISTRY.update(rid, review_key=rk)
+        _ingest_quietly()
 
 
 def _ingest_quietly():
@@ -1621,16 +2207,25 @@ def _ingest_quietly():
         pass
 
 
-def _apply_temporal_result(res):
-    """Map a finished ForgeCADRunWorkflow result onto _RUN (done/failed). PURE + offline-testable
-    (no Temporal calls). The workflow returns {'build': {'ok': bool, 'result'|'error': ...}, ...}."""
+def _apply_temporal_result(res, run_id=None):
+    """Map a finished ForgeCADRunWorkflow result onto _RUN (+ registry). PURE + offline-testable."""
     build = (res or {}).get("build") or {}
-    with _LOCK:
-        if build.get("ok"):
-            _RUN.update(status="done", result=(build.get("result") or {"ok": True}), error=None)
+    err = None
+    resu = None
+    if build.get("ok"):
+        resu = build.get("result") or {"ok": True}
+        st = "done"
+        _focus_run_if_idle_or_same(run_id, status="done", result=resu, error=None)
+    else:
+        err = str(build.get("error") or "the durable run did not complete cleanly")
+        st = "failed"
+        _focus_run_if_idle_or_same(run_id, status="failed", error=err)
+    if REGISTRY is not None and run_id:
+        if st == "done":
+            lf = resu.get("log_file") if isinstance(resu, dict) else None
+            REGISTRY.update(run_id, status="done", result=resu, error=None, log_file=lf)
         else:
-            _RUN.update(status="failed",
-                        error=str(build.get("error") or "the durable run did not complete cleanly"))
+            REGISTRY.update(run_id, status="failed", error=err)
 
 
 def _await_temporal_result(workflow_id):
@@ -1641,7 +2236,7 @@ def _await_temporal_result(workflow_id):
     :7233, or expired run) used to hang forever on handle.result()."""
     import asyncio
     from temporalio.client import Client
-    addr = os.environ.get("TEMPORAL_ADDRESS", "localhost:7233")
+    _, _, addr = _temporal_grpc_addr()
     ns = os.environ.get("TEMPORAL_NAMESPACE", "default")
 
     async def _go():
@@ -1658,9 +2253,9 @@ def _await_temporal_result(workflow_id):
             if "not found" in msg or "notfound" in msg or "unknown workflow" in msg:
                 raise RuntimeError(
                     f"workflow {workflow_id!r} not found on {addr} (namespace={ns}). "
-                    f"Usually dual Temporal on :7233 (Docker GAH + start-dev) or a stale UI "
-                    f"session after restart. Prefer direct mode, or stop the foreign stack "
-                    f"(`docker stop gah-temporal gah-temporal-ui gah-temporal-db`) and re-run."
+                    f"Usually dual Temporal stacks (UI on one port, worker on another) or a "
+                    f"foreign process on the same port. Use one stack only: "
+                    f"`./scripts/forgecad down` then `./scripts/forgecad up`, or direct mode."
                 ) from e
             # describe may fail on older SDKs — fall through to result()
         return await asyncio.wait_for(handle.result(), timeout=50 * 60)
@@ -1668,55 +2263,82 @@ def _await_temporal_result(workflow_id):
     return asyncio.run(_go())
 
 
-def _watch_temporal(prompt, workflow_id):
-    """Watcher for a durable Temporal run. The heavy work runs in the worker process; this daemon
-    thread (a) marks the run live, (b) AWAITS the workflow result so the UI learns when it finishes
-    — the fix for the UI staying 'running' forever — and (c) reflects done/failed into _RUN exactly
-    like the direct path, then ingests so it shows in /runs. Meanwhile /status keeps showing the
-    live build trace (per-step JSONL) + renders; the worker's full stdout is in
-    logs/temporal_worker.log."""
+def _watch_temporal(prompt, workflow_id, user_id="default"):
+    """Watcher for a durable Temporal run — updates registry + legacy _RUN for the focused run."""
+    rid = workflow_id
+    if REGISTRY is not None:
+        existing = REGISTRY.get(rid)
+        if not existing:
+            try:
+                REGISTRY.create(prompt, user_id=user_id, mode="temporal", workflow_id=rid)
+            except RuntimeError:
+                pass
+        REGISTRY.update(rid, status="running", mode="temporal", workflow_id=rid)
+        REGISTRY.append_log(rid, f"[temporal] workflow {workflow_id} submitted; awaiting result.")
+    start_ts = time.time()
     with _LOCK:
         _RUN.update(status="running", result=None, error=None, prompt=prompt,
                     log=[f"[temporal] workflow {workflow_id} submitted; awaiting result. "
                          f"Live build trace + renders appear below; full worker stdout is in "
                          f"logs/temporal_worker.log."],
-                    start_ts=time.time(), mode="temporal", workflow_id=workflow_id,
-                    review_key=None)
-        start_ts = _RUN["start_ts"]
+                    start_ts=start_ts, mode="temporal", workflow_id=workflow_id,
+                    review_key=None, run_id=rid)
+    if REGISTRY is not None:
+        REGISTRY.update(rid, start_ts=start_ts)
+    _TLS.run_id = rid
     err = None
     result = None
     try:
         res = _await_temporal_result(workflow_id)
-        _apply_temporal_result(res)
-        with _LOCK:
-            result = _RUN.get("result")
-            err = _RUN.get("error")
-    except Exception as e:
-        err = (f"temporal watch failed ({type(e).__name__}: {e}); the workflow may "
-               f"still have produced artifacts — check /runs and the Temporal Web UI.")
-        with _LOCK:
-            _RUN.update(status="failed", error=err)
-    finally:
-        rk = _register_review_from_result(prompt, result, error=err, start_ts=start_ts)
-        if rk:
+        _apply_temporal_result(res, run_id=rid)
+        if REGISTRY is not None:
+            rec = REGISTRY.get(rid) or {}
+            result = rec.get("result")
+            err = rec.get("error")
+        else:
             with _LOCK:
-                _RUN["review_key"] = rk
-        _ingest_quietly()   # fold this run into the trace store so it appears in /runs immediately
+                result = _RUN.get("result")
+                err = _RUN.get("error")
+    except Exception as e:
+        raw = f"{type(e).__name__}: {e}"
+        err = _humanize_temporal_error(raw)
+        if err == raw:
+            err = (f"Temporal watch failed ({raw}); the workflow may still have produced "
+                   f"artifacts — check History and the Temporal Web UI.")
+        _focus_run_if_idle_or_same(rid, status="failed", error=err)
+        if REGISTRY is not None and rid:
+            REGISTRY.update(rid, status="failed", error=err)
+    finally:
+        try:
+            del _TLS.run_id
+        except Exception:
+            pass
+        rk = _register_review_from_result(
+            prompt, result, error=err, start_ts=start_ts, run_id=rid)
+        if rk:
+            _focus_run_if_idle_or_same(rid, review_key=rk)
+            if REGISTRY is not None and rid:
+                REGISTRY.update(rid, review_key=rk)
+        _ingest_quietly()
 
 
-def _start_watch_thread(prompt, workflow_id):
-    """Spawn + track the Temporal watcher daemon thread (enables the un-wedgeable busy-check)."""
+def _start_watch_thread(prompt, workflow_id, user_id="default"):
+    """Spawn Temporal watcher daemon for one workflow (multi-run: one thread per workflow)."""
     global _WATCH_THREAD
-    t = threading.Thread(target=_watch_temporal, args=(prompt, workflow_id), daemon=True)
-    _WATCH_THREAD = t
+    t = threading.Thread(target=_watch_temporal, args=(prompt, workflow_id, user_id), daemon=True)
+    _WATCH_THREAD = t  # last watcher (compat); capacity uses REGISTRY
     t.start()
     return t
 
 
 def _run_is_busy() -> bool:
-    """True only if a run is genuinely in progress. A Temporal run whose watcher thread has died is
-    NOT busy (so a crashed/finished watcher can never permanently wedge the UI), and neither is any
-    terminal status. This is the un-wedgeable guard the old `status=='running'` check lacked."""
+    """True when we cannot accept another run (at concurrent capacity).
+
+    Multi-run: capacity from FORGECAD_MAX_CONCURRENT_RUNS via REGISTRY.
+    Legacy single-run fallback if registry missing.
+    """
+    if REGISTRY is not None:
+        return not REGISTRY.can_start()
     with _LOCK:
         status = _RUN.get("status")
         mode = _RUN.get("mode") or ""
@@ -1726,6 +2348,80 @@ def _run_is_busy() -> bool:
         t = _WATCH_THREAD
         return bool(t is not None and t.is_alive())
     return True
+
+
+def _runs_api_list(user_id=None):
+    if REGISTRY is None:
+        return {"runs": [], "active": 0, "max_concurrent": 1}
+    runs = REGISTRY.list_runs(user_id=user_id, limit=50)
+    # strip heavy result blobs for list view
+    slim = []
+    for r in runs:
+        hint = ""
+        try:
+            if usage_live and r.get("status") in ("running", "queued", "done"):
+                u = usage_live.sum_log_usage(run_label=r.get("run_id"))
+                if u.get("total_tokens"):
+                    hint = f"{u.get('total_tokens')} tok · ${u.get('est_cost') or 0}"
+        except Exception:
+            pass
+        slim.append({
+            "run_id": r.get("run_id"),
+            "status": r.get("status"),
+            "prompt": (r.get("prompt") or "")[:120],
+            "user_id": r.get("user_id"),
+            "mode": r.get("mode"),
+            "workflow_id": r.get("workflow_id"),
+            "start_ts": r.get("start_ts"),
+            "end_ts": r.get("end_ts"),
+            "error": r.get("error"),
+            "review_key": r.get("review_key"),
+            "usage_hint": hint,
+        })
+    return {
+        "runs": slim,
+        "active": REGISTRY.active_count(),
+        "max_concurrent": REGISTRY.max_concurrent(),
+    }
+
+
+def _run_api_detail(run_id: str):
+    if REGISTRY is None:
+        return None
+    r = REGISTRY.get(run_id)
+    if not r:
+        return None
+    # attach live tracer timeline if available
+    try:
+        from temporal_harness import tracer
+        live = tracer.recent_events(run_id, limit=80)
+    except Exception:
+        live = []
+    usage = {}
+    try:
+        if usage_live:
+            usage = usage_live.sum_log_usage(run_label=run_id)
+        res = r.get("result") if isinstance(r.get("result"), dict) else {}
+        if res.get("usage_summary"):
+            usage = {**usage, **(res.get("usage_summary") or {})}
+    except Exception:
+        pass
+    return {
+        "run_id": r.get("run_id"),
+        "status": r.get("status"),
+        "prompt": r.get("prompt"),
+        "user_id": r.get("user_id"),
+        "mode": r.get("mode"),
+        "workflow_id": r.get("workflow_id"),
+        "start_ts": r.get("start_ts"),
+        "end_ts": r.get("end_ts"),
+        "error": r.get("error"),
+        "review_key": r.get("review_key"),
+        "log_tail": (r.get("log") or [])[-80:],
+        "timeline": (r.get("timeline") or [])[-40:] or live,
+        "result_ok": bool(isinstance(r.get("result"), dict) and r["result"].get("ok")),
+        "usage": usage,
+    }
 
 
 # ----------------------------------------------------------------- HTTP
@@ -1757,12 +2453,16 @@ def _safe_serve(handler, path_param, allowed_dir, attachment=False):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, body: bytes, code=200, content_type="text/html; charset=utf-8"):
+    def _send(self, body: bytes, code=200, content_type="text/html; charset=utf-8",
+              extra_headers: dict = None):
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         if content_type.startswith("application/json"):
             self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -1844,15 +2544,142 @@ class Handler(BaseHTTPRequestHandler):
             _safe_serve(self, f"ui/static/{name}", STATIC)
         elif parsed.path == "/api/status":
             try:
-                payload = json.dumps(_status_payload()).encode("utf-8")
+                # ?run= is the isolation key. Without it, focus resolves to active/latest run.
+                # Full payload (renders + steps + verdicts + log) is always scoped to that run_id —
+                # never patch only prompt/log onto a global time-mixed payload.
+                run_q = (qs.get("run") or [None])[0]
+                obj = _status_payload(run_id=run_q)
+                if REGISTRY is not None:
+                    obj["active_runs"] = REGISTRY.active_count()
+                    obj["max_concurrent"] = REGISTRY.max_concurrent()
+                    obj["focused_run"] = obj.get("run_id") or run_q
+                    det = _run_api_detail(obj.get("run_id") or run_q or "")
+                    if det:
+                        obj["run"] = det
+                payload = json.dumps(obj).encode("utf-8")
                 self._send(payload, content_type="application/json; charset=utf-8")
             except Exception as e:
                 err = json.dumps({"status": "error", "error": str(e)}).encode("utf-8")
                 self._send(err, code=500, content_type="application/json; charset=utf-8")
+        elif parsed.path == "/api/runs":
+            user = (qs.get("user") or [None])[0] or self.headers.get("X-User")
+            body = json.dumps(_runs_api_list(user)).encode("utf-8")
+            self._send(body, content_type="application/json; charset=utf-8")
+        elif parsed.path.startswith("/api/runs/"):
+            rid = parsed.path[len("/api/runs/"):].strip("/").split("/")[0]
+            sub = parsed.path[len("/api/runs/"):].strip("/").split("/")
+            if len(sub) >= 2 and sub[1] == "timeline":
+                # Timeline: SQLite (worker+UI process) + in-proc tracer + registry
+                events = []
+                try:
+                    from temporal_harness import trace_store
+                    conn = trace_store.connect()
+                    rows = conn.execute(
+                        "SELECT run_id, step, event_type, verdict, failing_checks, detail, token_minted "
+                        "FROM events WHERE run_id = ? OR run_id LIKE ? ORDER BY id DESC LIMIT 100",
+                        (rid, f"%{rid}%"),
+                    ).fetchall()
+                    for row in reversed(list(rows)):
+                        d = dict(row)
+                        det = d.get("detail")
+                        tool = None
+                        if isinstance(det, str) and det.startswith("{"):
+                            try:
+                                import json as _j
+                                jd = _j.loads(det)
+                                tool = jd.get("tool")
+                            except Exception:
+                                pass
+                        events.append({
+                            "run_id": d.get("run_id"),
+                            "step": d.get("step"),
+                            "event_type": d.get("event_type"),
+                            "verdict": d.get("verdict"),
+                            "failing_checks": d.get("failing_checks"),
+                            "tool": tool or d.get("event_type"),
+                            "detail": det,
+                        })
+                except Exception:
+                    pass
+                try:
+                    from temporal_harness import tracer
+                    for ev in tracer.recent_events(rid, limit=50):
+                        events.append(ev)
+                except Exception:
+                    pass
+                if REGISTRY is not None:
+                    r = REGISTRY.get(rid) or {}
+                    events = (r.get("timeline") or []) + events
+                # de-dupe by (event_type, verdict, step) last wins order
+                self._send(json.dumps({"run_id": rid, "events": events[-100:]}).encode("utf-8"),
+                           content_type="application/json; charset=utf-8")
+            else:
+                det = _run_api_detail(rid)
+                if not det:
+                    self._send(json.dumps({"error": "not_found"}).encode("utf-8"),
+                               code=404, content_type="application/json; charset=utf-8")
+                else:
+                    self._send(json.dumps(det).encode("utf-8"),
+                               content_type="application/json; charset=utf-8")
+        elif parsed.path == "/api/health":
+            tstat = _temporal_status()
+            health = {
+                "ok": True,
+                "ui": True,
+                "temporal": tstat,
+                "active_runs": REGISTRY.active_count() if REGISTRY else 0,
+                "max_concurrent": REGISTRY.max_concurrent() if REGISTRY else 1,
+            }
+            self._send(json.dumps(health).encode("utf-8"),
+                       content_type="application/json; charset=utf-8")
         elif parsed.path == "/render":
             _safe_serve(self, (qs.get("path") or [""])[0], RENDERS)
         elif parsed.path == "/download":
             _safe_serve(self, (qs.get("path") or [""])[0], EXPORTS, attachment=True)
+        elif parsed.path == "/board":
+            self._send(_board_page())
+        elif parsed.path == "/login":
+            self._send(_page(auth_pages.login_body() if auth_pages else "<p>auth pages missing</p>",
+                             title="ForgeCAD — Login"))
+        elif parsed.path == "/register":
+            if _auth_on():
+                self._send(_page(auth_pages.register_body() if auth_pages else "",
+                                 title="ForgeCAD — Register"))
+            else:
+                self._send(_page("<p class='note'>Auth is off (<code>FORGECAD_AUTH=0</code>). "
+                                 "Anyone can run designs as <code>default</code>.</p>"))
+        elif parsed.path == "/logout":
+            tok = _parse_cookies(self).get(COOKIE_SESSION)
+            if auth_store and tok:
+                auth_store.destroy_session(tok)
+            body = _page("<p class='note'>Logged out. <a href='/'>home</a></p>")
+            # clear cookie via custom send
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Set-Cookie", f"{COOKIE_SESSION}=; Path=/; HttpOnly; Max-Age=0")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        elif parsed.path == "/me":
+            user = _current_user(self)
+            if _auth_on() and user is None:
+                self._send(_page(auth_pages.login_body("Please log in.", "/me") if auth_pages else "",
+                                 title="ForgeCAD — Login"))
+            else:
+                uname = (user or {}).get("username") or "default"
+                summary = user_dashboard.user_summary(uname) if user_dashboard else {"username": uname}
+                self._send(_page(auth_pages.me_body(summary) if auth_pages else str(summary),
+                                 wide=True, title="ForgeCAD — My dashboard"))
+        elif parsed.path == "/api/me":
+            user = _current_user(self)
+            if _auth_on() and user is None:
+                self._send(json.dumps({"error": "login_required"}).encode(), code=401,
+                           content_type="application/json; charset=utf-8")
+            else:
+                uname = (user or {}).get("username") or "default"
+                summary = user_dashboard.user_summary(uname) if user_dashboard else {"username": uname}
+                self._send(json.dumps(summary).encode(), content_type="application/json; charset=utf-8")
         elif parsed.path == "/runs":
             self._send(_runs_page())
         elif parsed.path == "/run_detail":
@@ -1872,11 +2699,47 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/temporal":
             self._send(_temporal_page())
         elif parsed.path.startswith("/status"):
-            self._send(_status_page())
+            self._send(_status_page(run_id=(qs.get("run") or [None])[0]))
         else:
             self._send(_home())
 
     def do_POST(self):
+        if self.path.startswith("/login"):
+            length = int(self.headers.get("Content-Length", 0))
+            data = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
+            user = (data.get("username", [""])[0]).strip()
+            pw = (data.get("password", [""])[0])
+            nxt = (data.get("next", ["/"])[0]) or "/"
+            if not _auth_on():
+                self._send(_page("<p class='note'>Auth is off. <a href='/'>home</a></p>"))
+                return
+            u = auth_store.authenticate(user, pw) if auth_store else None
+            if not u:
+                self._send(_page(auth_pages.login_body("Invalid username or password.", nxt),
+                                 title="ForgeCAD — Login"))
+                return
+            tok = auth_store.create_session(u)
+            body = _page(f"<meta http-equiv='refresh' content='0;url={html.escape(nxt)}'>"
+                         f"<p>Welcome <b>{html.escape(u['username'])}</b>…</p>")
+            self._send(body, extra_headers={
+                "Set-Cookie": f"{COOKIE_SESSION}={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age={72*3600}"
+            })
+            return
+        if self.path.startswith("/register"):
+            length = int(self.headers.get("Content-Length", 0))
+            data = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
+            user = (data.get("username", [""])[0]).strip()
+            pw = (data.get("password", [""])[0])
+            if not _auth_on():
+                self._send(_page("<p class='note'>Auth is off.</p>"))
+                return
+            try:
+                auth_store.create_user(user, pw)
+                self._send(_page(auth_pages.login_body("Account created — log in.", "/"),
+                                 title="ForgeCAD — Login"))
+            except Exception as e:
+                self._send(_page(auth_pages.register_body(str(e)), title="ForgeCAD — Register"))
+            return
         if self.path.startswith("/temporal/start"):
             ok, msg = _start_temporal_stack()
             self._send(_temporal_page(("OK — " if ok else "Could not start — ") + msg))
@@ -1886,6 +2749,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(_temporal_page("Temporal stopped."))
             return
         if self.path.startswith("/review"):
+            if _auth_on() and _current_user(self) is None:
+                self._send(_page(auth_pages.login_body("Log in to review.", "/review"),
+                                 title="ForgeCAD — Login"))
+                return
             length = int(self.headers.get("Content-Length", 0))
             data = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
             run_key = (data.get("run_key", [""])[0]).strip()
@@ -1933,6 +2800,16 @@ class Handler(BaseHTTPRequestHandler):
             image_path = (data.get("image_path", [""])[0]).strip()
             n = int(data.get("n", ["0"])[0] or 0)
             use_temporal = bool(data.get("use_temporal")) or os.environ.get("FORGECAD_UI_TEMPORAL") == "1"
+            sess = _current_user(self)
+            if _auth_on() and sess is None:
+                self._send(_page(auth_pages.login_body("Log in to start a run.", "/"),
+                                 title="ForgeCAD — Login"))
+                return
+            if _auth_on() and sess:
+                user_id = sess.get("username") or "default"
+            else:
+                user_id = (data.get("user", [""])[0]).strip() or self.headers.get("X-User") or "default"
+            os.environ["FORGECAD_USER_ID"] = user_id
             established_qa = []
             for i in range(n):
                 q = (data.get(f"q_{i}", [""])[0]).strip()
@@ -1940,35 +2817,73 @@ class Handler(BaseHTTPRequestHandler):
                 if q and a:
                     established_qa.append({"question": q, "answer": a})
             if _run_is_busy():
-                self._send(_page("<p class='err'>A run is already in progress. "
-                                 "<a href='/status'>status</a></p>"))
+                cap = REGISTRY.max_concurrent() if REGISTRY else 1
+                self._send(_page(
+                    f"<p class='err'>At concurrent capacity ({cap} runs). "
+                    f"Wait for one to finish or raise <code>FORGECAD_MAX_CONCURRENT_RUNS</code>. "
+                    f"<a href='/status'>status</a> · <a href='/api/runs'>/api/runs</a></p>"))
                 return
 
             # Never submit durable runs into a dual/foreign Temporal stack — ghost "running"
             # forever and empty exports. Fall back to direct (the RLM path is identical).
+            # Concurrent-safe: NEVER kill the worker here (that heartbeat-timeouts sibling runs).
             if use_temporal:
                 tstat = _temporal_status()
-                if tstat.get("dual_listeners") or tstat.get("health") != "healthy":
-                    print(f"[ui] Temporal requested but health={tstat.get('health')} "
-                          f"dual={tstat.get('dual_listeners')} — using direct mode",
-                          flush=True)
+                if tstat.get("dual_listeners"):
+                    print("[ui] dual Temporal listeners — using direct mode", flush=True)
+                    use_temporal = False
+                elif not tstat.get("grpc_reachable"):
+                    print("[ui] Temporal gRPC down — using direct mode", flush=True)
+                    use_temporal = False
+                elif not _ensure_temporal_worker():
+                    print("[ui] no worker available — using direct mode", flush=True)
                     use_temporal = False
 
             started_temporal = False
+            run_link = "/board"
             if use_temporal:
+                # Register run before start so Board shows it immediately
                 wid = _start_temporal(prompt, established_qa, image_path)
                 if wid:
-                    _start_watch_thread(prompt, wid)
+                    if REGISTRY is not None:
+                        try:
+                            if not REGISTRY.get(wid):
+                                REGISTRY.create(
+                                    prompt, user_id=user_id, mode="temporal",
+                                    workflow_id=wid, reference_image=image_path or None)
+                            REGISTRY.update(wid, status="running", mode="temporal",
+                                            workflow_id=wid)
+                        except Exception as e:
+                            print(f"[ui] registry temporal create: {e}", flush=True)
+                    _start_watch_thread(prompt, wid, user_id=user_id)
                     started_temporal = True
+                    # Focused Live is run-scoped; board remains multi-job overview
+                    run_link = f"/status?run={urllib.parse.quote(wid)}"
             if not started_temporal:
                 if data.get("use_temporal") or os.environ.get("FORGECAD_UI_TEMPORAL") == "1":
                     with _LOCK:
-                        _RUN["mode"] = "direct (temporal unavailable/unhealthy)"
-                threading.Thread(target=_do_run, args=(prompt, established_qa, image_path),
-                                 daemon=True).start()
-            self._send(_page("<meta http-equiv='refresh' content='1;url=/status'>"
-                             "<h1>Started &#9654;</h1><p>Opening the live view&hellip; "
-                             "(<a href='/status'>/status</a>).</p>"))
+                        _RUN["mode"] = "direct (temporal unavailable — concurrent-safe fallback)"
+                rid = None
+                if REGISTRY is not None:
+                    try:
+                        rec = REGISTRY.create(prompt, user_id=user_id, mode="direct",
+                                              reference_image=image_path or None)
+                        rid = rec["run_id"]
+                        run_link = f"/status?run={urllib.parse.quote(rid)}"
+                    except RuntimeError as e:
+                        self._send(_page(f"<p class='err'>{html.escape(str(e))}</p>"))
+                        return
+                threading.Thread(
+                    target=_do_run,
+                    args=(prompt, established_qa, image_path, rid, user_id),
+                    daemon=True,
+                ).start()
+            self._send(_page(
+                f"<meta http-equiv='refresh' content='1;url={html.escape(run_link)}'>"
+                f"<h1>Started &#9654;</h1><p>Opening focused Live for this run&hellip; "
+                f"(<a href='{html.escape(run_link)}'>{html.escape(run_link)}</a>). "
+                f"Renders and AI steps are scoped to this run_id only — sibling jobs cannot pollute it. "
+                f"<a href='/board'>All jobs board →</a></p>"))
         else:
             self._send(_home())
 

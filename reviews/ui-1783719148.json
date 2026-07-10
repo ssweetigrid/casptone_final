@@ -1,0 +1,23 @@
+{
+  "run_key": "ui-1783719148",
+  "prompt": "design a gaming mouse",
+  "title": null,
+  "geometry_status": "FAIL",
+  "geometry_checks": [],
+  "fidelity_status": null,
+  "fidelity_notes": null,
+  "fidelity_missing": [],
+  "trust_tier": "needs_review",
+  "verdict": null,
+  "render_paths": [],
+  "export_paths": [],
+  "log_file": null,
+  "review_reasons": [
+    "Geometry: FAIL",
+    "trust_tier=needs_review (not auto-certified)"
+  ],
+  "human_status": "pending",
+  "error": "temporal watch failed (WorkflowFailureError: Workflow execution failed); the workflow may still have produced artifacts \u2014 check /runs and the Temporal Web UI.",
+  "created_at": 1783719152.007482,
+  "updated_at": 1783719152.007482
+}

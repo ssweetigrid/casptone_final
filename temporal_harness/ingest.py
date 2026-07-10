@@ -21,9 +21,7 @@ from . import trace_store
 
 _ROOT = Path(__file__).resolve().parent.parent
 
-# Optional cost rates (USD per 1M tokens); default 0 so cost stays optional/honest.
-_COST_IN = float(os.environ.get("FORGECAD_COST_IN_PER_MTOK", "0") or 0)
-_COST_OUT = float(os.environ.get("FORGECAD_COST_OUT_PER_MTOK", "0") or 0)
+# Cost via billing.pricing table (config/pricing.yaml) or FORGECAD_COST_*_PER_MTOK env.
 
 _PROMPT_RE = re.compile(r"(?:user wants to design|[Dd]esign request)\s*:\s*'([^']+)'")
 _VERDICT_RE = re.compile(r'"verdict"\s*:\s*"(PASS|FAIL)"')
@@ -136,11 +134,12 @@ def ingest_log_file(conn, jsonl_path, sessions_dir="sessions", exports_dir="expo
     primitives_used = []
     had_reference = 0
     times = []
-    prompt_tokens = completion_tokens = 0
+    prompt_tokens = completion_tokens = cached_tokens = reasoning_tokens = 0
     build_events = []  # (step, verdict, failing_checks, fidelity_status, token_minted)
     step_records = []  # per-step RLM trace (code/output/tools/tokens/latency)
     token_str = None   # the verification token string (proof), captured from a PASS build event
     final_plan = None
+    provider_cost = 0.0
 
     for line in lines:
         line = line.strip()
@@ -158,6 +157,13 @@ def ingest_log_file(conn, jsonl_path, sessions_dir="sessions", exports_dir="expo
         u = o.get("usage") or {}
         prompt_tokens += int(u.get("prompt_tokens") or 0)
         completion_tokens += int(u.get("completion_tokens") or 0)
+        cached_tokens += int(u.get("cached_tokens") or 0)
+        reasoning_tokens += int(u.get("reasoning_tokens") or 0)
+        if u.get("cost") is not None:
+            try:
+                provider_cost += float(u.get("cost") or 0)
+            except Exception:
+                pass
 
         code = o.get("code") or ""
         output = o.get("output") or ""
@@ -298,18 +304,37 @@ def ingest_log_file(conn, jsonl_path, sessions_dir="sessions", exports_dir="expo
                 except Exception:
                     handoff_json = None
 
+    try:
+        import sys as _sys
+        _root = str(Path(__file__).resolve().parent.parent)
+        if _root not in _sys.path:
+            _sys.path.insert(0, _root)
+        import billing as _billing
+        _bill = _billing.estimate_cost(
+            prompt_tokens, completion_tokens, cached_tokens,
+            provider_cost=provider_cost if provider_cost else None,
+        )
+        est_cost = _bill.get("est_cost") or 0.0
+        model_name = _bill.get("model")
+    except Exception:
+        est_cost = 0.0
+        model_name = None
+    user_id = os.environ.get("FORGECAD_USER_ID") or None
+
     run_record = {
         "run_id": run_id, "started_at": started_at, "prompt": prompt, "title": title,
         "had_reference": had_reference, "num_clarifications": None, "assembly_kind": assembly_kind,
         "outcome": outcome, "final_verdict": final_verdict, "trust_tier": trust_tier,
         "num_build_iterations": len(build_events),
         "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-        "est_cost": round(prompt_tokens / 1e6 * _COST_IN + completion_tokens / 1e6 * _COST_OUT, 4),
+        "cached_tokens": cached_tokens, "reasoning_tokens": reasoning_tokens,
+        "est_cost": est_cost,
         "duration_s": round(duration_s, 1) if duration_s else None,
         "primitives_used": primitives_used, "measured_bbox": None,
         "log_file": str(p), "export_paths": export_paths, "source": "ingest",
         "plan_json": best_plan, "cadquery_code": cadquery_code,
         "handoff_json": handoff_json, "verification_token": token_str,
+        "user_id": user_id, "model_name": model_name,
     }
     trace_store.upsert_run(conn, run_record)
     # replace events for idempotency

@@ -21,12 +21,102 @@ place geometry is built and graded.
 | **PASS (human approved)** | Human saw STL + multi-view + report and clicked Approve in `/review` |
 | **Geometry FAIL** | Explicit host check failed — never silent |
 
-This README is the team's map. Failure history with evidence: **`fix.md`**. Presentation talk track:
-**`docs/MVP_PRESENTATION.md`**. **Team handoff one-pager: `docs/HANDOFF.md`**.
+This README is the team's map. Quick ops: **`docs/HANDOFF.md`**. Failure history: **`fix.md`**.
+Talk track: **`docs/MVP_PRESENTATION.md`**. Temporal details: **`docs/temporal.md`**.
+
+---
+
+## Quick start (team — share this block)
+
+```bash
+# 0) Prerequisites: Python 3.11+, Deno, git
+#    Deno: curl -fsSL https://deno.land/install.sh | sh
+#    Optional Temporal CLI (durable mode): brew install temporal
+
+cd /path/to/forgecad_v5
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+pip install -r temporal_harness/requirements.txt   # optional but recommended
+
+# API key for the RLM + vision critic (Gemini / OpenAI-compatible)
+cp .env.example .env 2>/dev/null || true
+echo 'RLM_MODEL_API_KEY="your-key-here"' >> .env
+# optional: RLM_MODEL_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
+
+# Optional multi-user auth (per-user dashboard + token costs)
+# echo 'FORGECAD_AUTH=1' >> .env
+# echo 'FORGECAD_ADMIN_USER=admin' >> .env
+# echo 'FORGECAD_ADMIN_PASSWORD=change-me' >> .env
+
+# 1) One command — UI + (if Temporal CLI present) dedicated Temporal :7234 + worker
+chmod +x scripts/forgecad
+./scripts/forgecad up
+# UI only (no Temporal):  ./scripts/forgecad up --direct
+
+# 2) Open the app
+open http://127.0.0.1:8765/          # Design (start here)
+open http://127.0.0.1:8765/board     # Live — all concurrent jobs
+open http://127.0.0.1:8765/review    # Review & Approve product PASS
+open http://127.0.0.1:8765/me        # My usage (tokens / cost)
+
+# Normal demos: leave Temporal UNCHECKED (direct RLM).
+#
+# Concurrent Temporal runs: ONE long-lived worker hosts MANY workflows.
+# NEVER restart the worker while jobs are running (that fails sibling runs via heartbeat timeout).
+# Upgrade worker only when idle: Temporal page Stop→Start, or:
+#   ./scripts/forgecad down && ./scripts/forgecad up
+
+# 3) Health
+./scripts/forgecad status
+curl -s http://127.0.0.1:8765/api/health | python3 -m json.tool
+
+# 4) Stop
+./scripts/forgecad down
+```
+
+### Multi-run vs multi-part (read this once)
+
+| Term | Meaning | Example |
+|------|---------|---------|
+| **One run** | One full design job (prompt → RLM → verify → export) | “design a mug” |
+| **Multi-run** | Several design jobs **at the same time** | Alice’s mug **and** Bob’s impeller both running |
+| **Multi-part** | One design that has many solid parts | One bicycle with frame + wheels |
+
+Open **`/board`**: left = concurrent jobs, right = which host tools the RLM called (`build_verify_render`, `compile_joints`, FAIL/PASS). Cap = `FORGECAD_MAX_CONCURRENT_RUNS` (default 4).
+
+### Docker vs `./scripts/forgecad` — why both?
+
+They start the **same product**. Compose is not a different CAD engine.
+
+| Command | Use when |
+|---------|----------|
+| `./scripts/forgecad up` | Laptop / daily team demo (uses local `.venv`, fast restart) |
+| `./scripts/forgecad up --direct` | Simplest: UI only, no Temporal |
+| `docker compose up --build` | Clean server / reproducible stack (first build is **large/slow**) |
+
+Docker does **not** replace: API keys, `run.yaml` model names, pricing (`config/pricing.yaml`), or login (`FORGECAD_AUTH=1`). It only packages processes.
+
+| URL | Purpose |
+|-----|---------|
+| `/` | New design (prompt → clarify → run) |
+| `/board` | **Live multi-run board** — concurrent jobs + tool timeline + token hints |
+| `/me` | **My dashboard** — your runs, tokens, estimated cost |
+| `/login` | Login when `FORGECAD_AUTH=1` |
+| `/status` | Focused live view (one run; `?run=…`) |
+| `/review` | Human gate: Geometry OK → Approve → product PASS |
+| `/benchmark` | Delivered capability + MVP gates |
+| `/runs` | Historical trace-store browser |
+| `/api/runs` | JSON concurrent/recent runs |
+| `/api/me` | JSON for current user aggregates |
+| `/api/health` | Stack health JSON |
+
+**Docker (optional full stack):** copy `.env` with `RLM_MODEL_API_KEY`, then  
+`docker compose up --build` → UI `:8765`, Temporal gRPC host `:7234`, Temporal UI `:8234`.
 
 ---
 
 ## Table of contents
+0. [Quick start (team)](#quick-start-team--share-this-block)
 1. [The 30-second mental model](#1-the-30-second-mental-model)
 2. [A single session, end to end](#2-a-single-session-end-to-end)
 3. [The in-loop build→verify→render cycle (the heart)](#3-the-in-loopbuildverifyrender-cycle-the-heart)
@@ -34,7 +124,7 @@ This README is the team's map. Failure history with evidence: **`fix.md`**. Pres
 5. [Capability tiers — how far the agent climbs](#5-capability-tiers--how-far-the-agent-climbs)
 6. [The reliability architecture (every guarantee)](#6-the-reliability-architecture-every-guarantee)
 7. [Project layout](#7-project-layout)
-8. [Setup & run](#8-setup--run)
+8. [Setup & run (detailed)](#8-setup--run)
 9. [Tests](#9-tests)
 10. [The honest boundary — what to expect](#10-the-honest-boundary--what-to-expect)
 
@@ -349,7 +439,9 @@ These are the host-side gates that make the system trustworthy regardless of how
 *   [run.yaml](file:///Users/makumar/Documents/forgecad_v5/run.yaml) — model + budgets, generation params, `skill`/`schema`/`clarify` flags.
 *   [plan_store.py](file:///Users/makumar/Documents/forgecad_v5/plan_store.py) — handles saving/loading plans from `sessions/`.
 *   [trace_view.py](file:///Users/makumar/Documents/forgecad_v5/trace_view.py) — renders the agent trace from JSONL logs.
-*   [ui_server.py](file:///Users/makumar/Documents/forgecad_v5/ui_server.py) — the single-page local UI: prompt → clarify → run (direct or durable-via-Temporal) → live build timeline, plans, CadQuery code, renders, downloads.
+*   [ui_server.py](file:///Users/makumar/Documents/forgecad_v5/ui_server.py) — local UI: New run, **Board** (multi-run), Live, Review, Benchmark, History.
+*   [run_registry.py](file:///Users/makumar/Documents/forgecad_v5/run_registry.py) — concurrent multi-run / soft multi-user state.
+*   [scripts/forgecad](file:///Users/makumar/Documents/forgecad_v5/scripts/forgecad) — single command `up|down|status|run`.
 *   📂 [temporal_harness/](file:///Users/makumar/Documents/forgecad_v5/temporal_harness/) — the harness layer (durable orchestration + the trace/evidence store + analytics); see [docs/temporal.md](file:///Users/makumar/Documents/forgecad_v5/docs/temporal.md).
 *   [README.md](file:///Users/makumar/Documents/forgecad_v5/README.md) — canonical docs (this file).
 *   [fix.md](file:///Users/makumar/Documents/forgecad_v5/fix.md) — the full, evidence-backed history of every failure mode and its fix.
@@ -378,64 +470,150 @@ These are the host-side gates that make the system trustworthy regardless of how
 
 ## 8. Setup & run
 
+### 8.1 Prerequisites
+
+| Tool | Why | Install |
+|------|-----|---------|
+| **Python 3.11+** | Orchestrator, kernel, UI | `python3 --version` |
+| **Deno** | fast-rlm RLM engine | `curl -fsSL https://deno.land/install.sh \| sh` |
+| **RLM API key** | LLM + vision critic | Put in `.env` as `RLM_MODEL_API_KEY` |
+| **Temporal CLI** *(optional)* | Durable multi-stage runs | `brew install temporal` |
+| **Docker** *(optional)* | Full isolated stack | Docker Desktop / Engine |
+
+Model names live in `run.yaml` (`primary_agent` / `sub_agent`). CadQuery + MeshLib install via
+`requirements.txt` (large native deps — first `pip install` can take several minutes).
+
+### 8.2 First-time install
+
 ```bash
+git clone <your-fork-or-path> forgecad_v5 && cd forgecad_v5
 python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt          # CadQuery/OCP, MeshLib, matplotlib, mcp, fast-rlm, ...
-# Deno is required by fast-rlm: curl -fsSL https://deno.land/install.sh | sh
-echo 'RLM_MODEL_API_KEY="your-gemini-api-key"' > .env   # AIzaSy.../AQ. → routed to Google AI Studio
+pip install -r requirements.txt
+pip install -r temporal_harness/requirements.txt
+
+# Credentials (never commit real keys)
+cat > .env << 'EOF'
+RLM_MODEL_API_KEY="your-key"
+# RLM_MODEL_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
+EOF
 ```
 
-Set the latest capable model in `run.yaml` (`primary_agent`/`sub_agent`); the same model powers the
-host-side vision brief + design critic (`FORGECAD_VISION_MODEL` is derived from it).
+### 8.3 Day-to-day: single command
 
 ```bash
 source .venv/bin/activate
-python orchestrator.py        # CLI: request → clarify → RLM loop → token gate → export
-python ui_server.py           # http://127.0.0.1:8765 — New run / Live / Review / Benchmark / Runs
+./scripts/forgecad up              # Temporal :7234 + worker + UI :8765
+./scripts/forgecad status          # JSON health
+./scripts/forgecad down            # stop processes this CLI started
+./scripts/forgecad up --direct     # UI only (direct RLM; no Temporal)
 ```
 
-**Team demo defaults:** use **direct mode** (leave Temporal unchecked) unless the nav badge is
-**Temporal: healthy** with a **single** process on port 7233. If Docker `gah-temporal` and
-`temporal server start-dev` both listen on 7233, the UI forces direct mode (dual stack = ghost runs).
+`scripts/start_harness.sh` is a thin wrapper around `./scripts/forgecad up`.
 
-Outputs: `exports/` (STL/STEP/handoff), `renders/`, `sessions/`, `reviews/` (human decisions).
-Logs: `logs/*.jsonl`. Best-effort: `besteffort_*.{stl,step,png}`.
+**Ports (defaults):**
+
+| Service | Port | Notes |
+|---------|------|--------|
+| ForgeCAD UI | `8765` | `FORGECAD_UI_PORT` |
+| Temporal gRPC | `7234` | `FORGECAD_TEMPORAL_PORT` — avoids clash with other apps on `7233` |
+| Temporal Web UI | `8234` | `FORGECAD_TEMPORAL_UI_PORT` |
+
+If something else already owns `:7233` (e.g. another project's Docker Temporal), **do not share it**.
+ForgeCAD is configured for dedicated ports; `./scripts/forgecad status` warns if `:7233` is busy.
+
+### 8.4 Classic commands (if you prefer not to use the CLI)
 
 ```bash
-# Capability the platform already delivers (tokens + STL) — usually stronger than MVP latency gates:
+source .venv/bin/activate
+python ui_server.py                # http://127.0.0.1:8765
+python orchestrator.py             # interactive CLI pipeline
+# Durable (manual):
+#   temporal server start-dev --port 7234 --ui-port 8234
+#   TEMPORAL_ADDRESS=127.0.0.1:7234 python -m temporal_harness.worker
+```
+
+### 8.5 Docker Compose
+
+```bash
+# .env must contain RLM_MODEL_API_KEY
+docker compose up --build
+# UI http://localhost:8765  · Temporal UI http://localhost:8234  · gRPC host:7234 → container:7233
+```
+
+### 8.6 Multi-run, multi-user auth, tokens & cost
+
+| Concern | How |
+|---------|-----|
+| **Concurrent runs** | Up to `FORGECAD_MAX_CONCURRENT_RUNS` (default **4**) |
+| **Live board** | **`/board`** — jobs + tool timeline + token/cost hints |
+| **Focused live** | `/status?run=<run_id>` |
+| **Auth off (default)** | Open local tool; soft label via `X-User` |
+| **Auth on** | `FORGECAD_AUTH=1` → `/login`, `/register`, `/me`; runs attributed to username |
+| **Token usage** | fast-rlm writes `usage` on every JSONL step; ingest + live sum; no Deno fork |
+| **Cost** | `config/pricing.yaml` (USD / 1M tokens) or `FORGECAD_COST_IN_PER_MTOK` / `OUT` |
+| **My dashboard** | **`/me`** — your runs, prompt/completion tokens, est. $ |
+| **Temporal activities** | Coarse stages + heartbeats — **not** one activity per tool |
+| **Product PASS** | Human **Approve** on `/review` only |
+
+```bash
+# Enable auth (team server)
+export FORGECAD_AUTH=1
+export FORGECAD_ADMIN_USER=admin
+export FORGECAD_ADMIN_PASSWORD='change-me'
+./scripts/forgecad up --direct
+
+curl -s http://127.0.0.1:8765/api/runs | python3 -m json.tool
+curl -s http://127.0.0.1:8765/api/me | python3 -m json.tool   # after login cookie
+curl -s http://127.0.0.1:8765/api/health | python3 -m json.tool
+```
+
+**How tokens are measured (fast-rlm):** each LLM call records `prompt_tokens` / `completion_tokens` /
+`cached_tokens` in the run JSONL; orchestrator prints `result["usage"]` and estimates `$` via
+`billing.py`. Ingest stores totals per run for the dashboard.
+
+### 8.7 Artifacts & scorecards
+
+| Path | Contents |
+|------|----------|
+| `exports/<run_id>/` | STL, STEP, handoff JSON, CadQuery script |
+| `renders/<run_id>/` | Multi-view PNGs |
+| `logs/*.jsonl` | Full RLM REPL traces |
+| `sessions/` | Saved plans |
+| `reviews/` | Human approve/reject packages |
+| `temporal_harness/forgecad_traces.db` | Trace / analytics store |
+
+```bash
+# What we actually shipped (token + STL) — show this to stakeholders
 python scripts/run_benchmark.py --from-exports
-# Strict single_solid MVP scorecard from trace logs:
+
+# Strict single_solid MVP latency/first-pass gates (may be red; be honest)
 python scripts/run_benchmark.py --from-logs
 ```
 
-### The harness layer (durable runs + the trace flywheel + the UI)
+### 8.8 Useful environment variables
 
-`temporal_harness/` wraps ForgeCAD (no engine changes) with two layers: **Temporal** for durable,
-auditable orchestration over coarse run stages (opt-in), and a **SQLite trace/evidence store** that
-mines every run's `logs/`+`sessions/`+`exports/` — capturing the **full plan, the whole-design
-CadQuery, every build/verify verdict, fidelity, token, and token spend, the per-step RLM trace
-(code/output/tool-calls/latency), and the exact `forgecad.handoff.v1` artifact** — for the learning
-flywheel. The UI shows all of it in one place. Every verified design ships **two exact handoffs**: the
-**STEP** B-rep and a **parametric `forgecad.handoff.v1` JSON + exact CadQuery** (every operation,
-parameter/custom-code, pattern, and the exact resolved placement from the kernel's *observational*
-build trace — the engine stays byte-identical). See [docs/temporal.md](docs/temporal.md). Quick
-commands:
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `RLM_MODEL_API_KEY` | *(required)* | LLM credentials |
+| `RLM_MODEL_BASE_URL` | optional | OpenAI-compatible base URL |
+| `FORGECAD_UI_PORT` | `8765` | UI bind port |
+| `FORGECAD_TEMPORAL_PORT` | `7234` | Temporal gRPC for `forgecad up` |
+| `FORGECAD_TEMPORAL_UI_PORT` | `8234` | Temporal Web UI |
+| `TEMPORAL_ADDRESS` | `127.0.0.1:7234` | Worker/client address |
+| `FORGECAD_MAX_CONCURRENT_RUNS` | `4` | Concurrent designs per UI process |
+| `FORGECAD_WORKER_THREADS` | `4` | Activity threads per worker process |
+| `FORGECAD_LIVE_TRACE` | `1` | Host MCP → SQLite timeline (`0` to disable writes) |
+| `FORGECAD_CONTACT_EPS` | `0.5` | Contact tolerance (mm) |
 
-```bash
-python -m temporal_harness.ingest      # mine all past runs into the trace store
-python -m temporal_harness.analytics   # print the "where it loses / is it getting smarter" dashboard
-# the UI (top nav: New run / Runs / Analytics / Temporal Dashboard) — /runs browses every past run's
-# full inner-loop detail (plan, CadQuery code, verdicts, renders):
-python ui_server.py                    # http://127.0.0.1:8765
-# durable runs (opt-in): the Temporal CLI is a SEPARATE install from the pip SDK —
-#   brew install temporal   (or: curl -sSf https://temporal.download/cli.sh | sh)
-#   pip install -r temporal_harness/requirements.txt
-#   bash scripts/start_harness.sh      # one command: dev server + worker + UI (Ctrl+C stops all)
-```
+### 8.9 Suggested demo path for the team
 
-Useful env knobs: `FORGECAD_CONTACT_EPS` (contact tolerance, default 0.5 mm), the mating-gate trio
-above, `FORGECAD_CHECKPOINT_FILE` (set by the orchestrator per run), `FORGECAD_REFERENCE_IMAGE`,
-`FORGECAD_SIZE_CONSTRAINT` (auto-set from an explicit user-stated dimension → the `size_envelope` gate).
+1. `./scripts/forgecad up` (or `up --direct`).
+2. **New run** — single-part (impeller/mug) or multi-part concept (heli / simplified fan).
+3. Open **Board** — watch status + tool timeline while it runs.
+4. **Review** — Geometry OK → **Approve** only if form is acceptable → product PASS.
+5. **Benchmark** — show capability (exports) and be honest about MVP latency gates.
+
+More ops notes: [`docs/HANDOFF.md`](docs/HANDOFF.md). Temporal design: [`docs/temporal.md`](docs/temporal.md).
 
 ---
 
@@ -450,6 +628,8 @@ for t in tests/test_*.py; do .venv/bin/python "$t" || break; done
 .venv/bin/python tests/test_acceptance_integrity.py
 .venv/bin/python tests/test_layout_affordance.py
 .venv/bin/python tests/test_ui_temporal_status.py
+.venv/bin/python tests/test_run_registry.py
+.venv/bin/python tests/test_live_trace.py
 ```
 
 The suite is **offline and deterministic** (no Deno / no live vision needed) — it locks down the build,

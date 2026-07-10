@@ -212,18 +212,187 @@
     if (!root) return;
     if (root.dataset.terminal === "1" && root.dataset.pollOnce !== "1") return;
 
-    fetch("/api/status", { headers: { Accept: "application/json" }, cache: "no-store" })
+    // Prefer explicit ?run=; else data-run-id baked into the SSR page so polls never
+    // fall back to a time-mixed global status when concurrent jobs exist.
+    var params = new URLSearchParams(location.search);
+    var runQ = params.get("run") || root.getAttribute("data-run-id") || "";
+    var url = "/api/status" + (runQ ? "?run=" + encodeURIComponent(runQ) : "");
+
+    fetch(url, { headers: { Accept: "application/json" }, cache: "no-store" })
       .then(function (r) {
         return r.json();
       })
       .then(function (data) {
+        if (data && data.run_id && root && !root.getAttribute("data-run-id")) {
+          root.setAttribute("data-run-id", data.run_id);
+        }
+        var ridEl = document.getElementById("live-run-id");
+        if (ridEl && data && data.run_id) ridEl.textContent = data.run_id;
         renderStatus(data);
-        if (data.status === "running") {
+        if (data.status === "running" || data.status === "queued") {
           setTimeout(pollStatus, 2500);
         }
       })
       .catch(function () {
         setTimeout(pollStatus, 4000);
+      });
+  }
+
+  /* ---------- live multi-run board ---------- */
+  var boardFocus = null;
+
+  function badgeClass(st) {
+    if (st === "running" || st === "queued") return "live";
+    if (st === "done") return "on";
+    if (st === "failed") return "off";
+    return "warn";
+  }
+
+  function fmtAge(ts) {
+    if (!ts) return "—";
+    var s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+    if (s < 60) return s + "s";
+    if (s < 3600) return Math.floor(s / 60) + "m";
+    return Math.floor(s / 3600) + "h";
+  }
+
+  function renderBoard(data) {
+    var host = document.getElementById("board-runs");
+    if (!host) return;
+    var runs = (data && data.runs) || [];
+    var active = data.active != null ? data.active : 0;
+    var maxc = data.max_concurrent != null ? data.max_concurrent : "?";
+    var cap = document.getElementById("board-cap");
+    if (cap) {
+      cap.textContent = active + " / " + maxc + " active";
+      cap.className = "badge " + (active > 0 ? "live" : "on");
+    }
+    if (!runs.length) {
+      host.innerHTML =
+        '<p class="note">No runs in this UI process yet. <a href="/">Start a design</a> — ' +
+        "multiple runs can execute concurrently.</p>";
+      return;
+    }
+    var html = "";
+    runs.forEach(function (r) {
+      var id = r.run_id || "";
+      var st = r.status || "?";
+      var prompt = (r.prompt || "").slice(0, 90);
+      var sel = boardFocus === id ? " selected" : "";
+      var usageHint = r.usage_hint || "";
+      html +=
+        '<button type="button" class="board-row' +
+        sel +
+        '" data-run-id="' +
+        esc(id) +
+        '">' +
+        '<span class="badge ' +
+        badgeClass(st) +
+        '">' +
+        esc(st) +
+        "</span>" +
+        '<span class="board-row-main">' +
+        '<span class="board-prompt">' +
+        esc(prompt || "(no prompt)") +
+        "</span>" +
+        '<span class="board-meta">' +
+        esc(id) +
+        " · " +
+        esc(r.mode || "") +
+        " · user " +
+        esc(r.user_id || "default") +
+        " · " +
+        fmtAge(r.start_ts) +
+        " ago" +
+        (usageHint ? " · " + esc(usageHint) : "") +
+        "</span>" +
+        "</span>" +
+        '<a class="board-open" href="/status?run=' +
+        encodeURIComponent(id) +
+        '" onclick="event.stopPropagation()">Live →</a>' +
+        "</button>";
+    });
+    host.innerHTML = html;
+  }
+
+  function renderTimeline(payload) {
+    var el = document.getElementById("board-timeline");
+    var meta = document.getElementById("board-focus-meta");
+    var fid = document.getElementById("board-focus-id");
+    var open = document.getElementById("board-open-live");
+    if (!el) return;
+    var rid = (payload && payload.run_id) || boardFocus || "";
+    if (fid) fid.textContent = rid ? "(" + rid + ")" : "";
+    if (open && rid) open.href = "/status?run=" + encodeURIComponent(rid);
+    var events = (payload && payload.events) || [];
+    if (!events.length) {
+      el.innerHTML =
+        '<p class="note">No tool events yet (run may be starting, or live trace disabled).</p>';
+      if (meta) meta.textContent = "Waiting for host MCP / build_verify events…";
+      return;
+    }
+    if (meta) {
+      meta.textContent = events.length + " event(s) — newest last";
+    }
+    var lines = events
+      .slice(-80)
+      .map(function (ev) {
+        var tool = ev.tool || ev.event_type || "?";
+        var v = ev.verdict || "";
+        var fail = ev.failing_checks
+          ? Array.isArray(ev.failing_checks)
+            ? ev.failing_checks.join(",")
+            : String(ev.failing_checks)
+          : "";
+        var cls = v === "PASS" || v === "pass" ? "ok" : v === "FAIL" || v === "fail" ? "err" : "note";
+        return (
+          '<div class="tl-row"><span class="tl-tool">' +
+          esc(tool) +
+          '</span> <span class="' +
+          cls +
+          '">' +
+          esc(v || "—") +
+          "</span>" +
+          (fail ? ' <span class="err">' + esc(fail) + "</span>" : "") +
+          "</div>"
+        );
+      })
+      .join("");
+    el.innerHTML = lines;
+    el.scrollTop = el.scrollHeight;
+  }
+
+  function pollBoard() {
+    if (!document.getElementById("board-runs")) return;
+    fetch("/api/runs", { headers: { Accept: "application/json" }, cache: "no-store" })
+      .then(function (r) {
+        return r.json();
+      })
+      .then(function (data) {
+        renderBoard(data);
+        // Auto-focus first active run if none selected
+        if (!boardFocus && data.runs && data.runs.length) {
+          var active = data.runs.find(function (r) {
+            return r.status === "running" || r.status === "queued";
+          });
+          boardFocus = (active || data.runs[0]).run_id;
+        }
+        if (boardFocus) {
+          return fetch("/api/runs/" + encodeURIComponent(boardFocus) + "/timeline", {
+            headers: { Accept: "application/json" },
+            cache: "no-store",
+          }).then(function (r) {
+            return r.json();
+          });
+        }
+        return null;
+      })
+      .then(function (tl) {
+        if (tl) renderTimeline(tl);
+        setTimeout(pollBoard, 2500);
+      })
+      .catch(function () {
+        setTimeout(pollBoard, 4000);
       });
   }
 
@@ -244,11 +413,43 @@
         e.preventDefault();
         expandAll(t.getAttribute("data-collapse-all") || "details[data-persist]", false);
       }
+      // board row select
+      var row = t.closest && t.closest(".board-row");
+      if (row && row.dataset.runId) {
+        e.preventDefault();
+        boardFocus = row.dataset.runId;
+        pollBoard();
+      }
     });
 
     if (document.getElementById("live-root")) {
       pollStatus();
     }
+    if (document.getElementById("board-runs") || window.__FORGECAD_BOARD__) {
+      var params = new URLSearchParams(location.search);
+      if (params.get("run")) boardFocus = params.get("run");
+      pollBoard();
+    }
+    // Nav "More" menu
+    document.querySelectorAll(".more-toggle").forEach(function (btn) {
+      btn.addEventListener("click", function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        var panel = btn.parentElement && btn.parentElement.querySelector(".more-panel");
+        if (!panel) return;
+        var open = panel.hasAttribute("hidden");
+        panel.toggleAttribute("hidden", !open);
+        btn.setAttribute("aria-expanded", open ? "true" : "false");
+      });
+    });
+    document.addEventListener("click", function () {
+      document.querySelectorAll(".more-panel").forEach(function (p) {
+        p.setAttribute("hidden", "");
+      });
+      document.querySelectorAll(".more-toggle").forEach(function (b) {
+        b.setAttribute("aria-expanded", "false");
+      });
+    });
   });
 
   // export for inline handlers if needed

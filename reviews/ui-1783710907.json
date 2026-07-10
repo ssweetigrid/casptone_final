@@ -1,0 +1,52 @@
+{
+  "run_key": "ui-1783710907",
+  "prompt": "design a office chair",
+  "title": "Office Chair",
+  "geometry_status": "PASS",
+  "geometry_checks": [
+    {
+      "detail": "volume = 57602115.0626 mm^3",
+      "name": "positive_volume",
+      "passed": true
+    },
+    {
+      "detail": "all 11 part(s) individually sound (each one connected body)",
+      "name": "parts_sound",
+      "passed": true
+    },
+    {
+      "detail": "all 11 part(s) form ONE connected object (touch within 0.5mm)",
+      "name": "assembly_coherent",
+      "passed": true
+    },
+    {
+      "detail": "no two parts interpenetrate (contacts are flush)",
+      "name": "no_interpenetration",
+      "passed": true
+    }
+  ],
+  "fidelity_status": null,
+  "fidelity_notes": null,
+  "fidelity_missing": [],
+  "trust_tier": "needs_review",
+  "verdict": "PASS",
+  "render_paths": [
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783710907/output_Office_Chair.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783710907/solid-b88d535b.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783710907/solid-80ec99b8.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783710907/solid-54cfccb5.png"
+  ],
+  "export_paths": [
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783710907/output_Office_Chair.stl",
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783710907/output_Office_Chair.step",
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783710907/output_Office_Chair.handoff.json",
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783710907/output_Office_Chair.cq.py"
+  ],
+  "log_file": "/Users/makumar/Documents/forgecad_v5/logs/geometry_planning_2026-07-10T19-15-32-053Z.jsonl",
+  "review_reasons": [
+    "trust_tier=needs_review (not auto-certified)"
+  ],
+  "human_status": "pending",
+  "created_at": 1783711266.541718,
+  "updated_at": 1783711266.541718
+}

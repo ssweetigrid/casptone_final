@@ -267,11 +267,16 @@ def generate_clarification_questions(user_prompt, config, llm_kwargs, flags):
         questions = []
 
     import re as _re
-    if not questions and not _re.search(r"\d", user_prompt or ""):
-        questions = ["This request doesn't specify key parameters. What should I design to — "
-                     "overall size (mm), load/weight capacity, material, and any required "
-                     "features? (reply with specifics, or 'use sensible defaults')"]
-        print("[clarify] prompt is under-specified — asking one consolidated question.")
+    if not questions:
+        # Always offer at least standard questions so Temporal/UI never skip clarify by accident
+        questions = [
+            "About how big should it be overall? (e.g. fits in hand ~10 cm / desktop ~30 cm / give mm; or 'use standard defaults')",
+            "Any must-have features or constraints? (mounting, moving parts, material; or 'use standard defaults')",
+            "How refined should the form be? (blocky concept / medium detail / high detail; or 'use standard defaults')",
+        ]
+        if _re.search(r"\d", user_prompt or ""):
+            questions = questions[:2]  # size already hinted in prompt
+        print("[clarify] using standard fallback questions (LLM returned none).")
     return [q.strip() for q in questions if (q or "").strip()]
 
 
@@ -413,14 +418,19 @@ def main():
     sys.exit(0 if result.get("ok") else 1)
 
 
-def run_pipeline(user_prompt, established_qa, reference_image_path=None):
+def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_label=None):
     """Run the full stateful pipeline for a prompt + already-gathered clarifier answers (+ an
     OPTIONAL user reference image). Used by the CLI and the test UI. Returns a result dict on
     success; raises PipelineError on an honest failure (the caller decides exit/display).
 
     If a reference image is given, we extract a text FORM BRIEF from it (host-side vision) and feed
     it to the planner, and pass the image path to the kernel server so the design-review critic can
-    judge the render AGAINST the reference. With no reference, behaviour is exactly as before."""
+    judge the render AGAINST the reference. With no reference, behaviour is exactly as before.
+
+    `run_label` (preferred over FORGECAD_RUN_LABEL env) scopes renders/exports to
+    renders/<run_label>/ and exports/<run_label>/. Passing it explicitly is required for
+    concurrent multi-run safety — process-global env can race between threads.
+    """
     asked_file = Path(__file__).parent / ".asked_clarifications.json"
     if asked_file.exists():
         try:
@@ -574,21 +584,27 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
     # sound+coherent candidate here; the orchestrator promotes it at run end (even on no-FINAL).
     checkpoint_path = tempfile.mktemp(suffix=".forgecad_ckpt.json")
     import datetime as _dt
-    _rl = os.environ.get("FORGECAD_RUN_LABEL") or f"run-{_dt.datetime.now():%Y%m%d-%H%M%S}"
+    import threading as _threading
+    # Concurrent-safe paths: each run uses LOCAL dirs + child env copies.
+    # Never wipe global renders/ (that destroyed sibling concurrent runs).
+    # Prefer explicit run_label arg over process env (env races under concurrent UI threads).
+    _rl = (
+        run_label
+        or os.environ.get("FORGECAD_RUN_LABEL")
+        or os.environ.get("FORGECAD_RUN_ID")
+        or f"run-{_dt.datetime.now():%Y%m%d-%H%M%S}"
+    )
     _safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in str(_rl))[:80]
     _rdir = Path(__file__).parent / "renders" / _safe
     _rdir.mkdir(parents=True, exist_ok=True)
-    os.environ["FORGECAD_RENDER_DIR"] = str(_rdir)
-    # Mirror the per-run foldering for EXPORTS (STL/STEP/handoff/cq.py): exports/<run_label>/, set
-    # via env so BOTH the success path and _best_effort_salvage write there. Flat fallback when the
-    # env is unset keeps direct unit-test calls writing to exports/ exactly as before.
     _edir = Path(__file__).parent / "exports" / _safe
     _edir.mkdir(parents=True, exist_ok=True)
-    os.environ["FORGECAD_EXPORT_DIR"] = str(_edir)
-    try:
-        [_p.unlink() for _p in (Path(__file__).parent / "renders").glob("solid-*.png")]
-    except Exception:
-        pass
+    # Thread-local so concurrent direct/Temporal activities in one process don't clobber paths
+    if not hasattr(run_pipeline, "_tls"):
+        run_pipeline._tls = _threading.local()
+    run_pipeline._tls.render_dir = _rdir
+    run_pipeline._tls.export_dir = _edir
+    run_pipeline._tls.run_label = _safe
     if os.path.exists(checkpoint_path):
         try:
             os.unlink(checkpoint_path)
@@ -597,15 +613,18 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
 
     geom_env = {attestation.SECRET_ENV_VAR: run_secret,
                 "FORGECAD_CHECKPOINT_FILE": checkpoint_path,
-                "FORGECAD_INTENT": json.dumps({"prompt": user_prompt, "clarifications": established_qa})}
+                "FORGECAD_INTENT": json.dumps({"prompt": user_prompt, "clarifications": established_qa}),
+                "FORGECAD_RUN_LABEL": _safe,
+                "FORGECAD_RUN_ID": _safe,
+                "FORGECAD_RENDER_DIR": str(_rdir),
+                "RENDER_DIR": str(_rdir),
+                "FORGECAD_EXPORT_DIR": str(_edir),
+                }
     if os.environ.get("RLM_MODEL_API_KEY"):
         geom_env["RLM_MODEL_API_KEY"] = os.environ["RLM_MODEL_API_KEY"]
     if os.environ.get("RLM_MODEL_BASE_URL"):
         geom_env["RLM_MODEL_BASE_URL"] = os.environ["RLM_MODEL_BASE_URL"]
     geom_env["FORGECAD_VISION_MODEL"] = config.get("primary_agent") or "gemini-2.5-pro"
-    geom_env["RENDER_DIR"] = os.environ.get("FORGECAD_RENDER_DIR") or str(Path(__file__).parent / "renders")
-    if False:
-        pass  # _placeholder_render_dir
     if reference_image_path and os.path.exists(reference_image_path):
         geom_env["FORGECAD_REFERENCE_IMAGE"] = str(reference_image_path)
     # P2: in the NO-IMAGE case, pass the reasoned form brief so the (otherwise weak "recognizable?")
@@ -620,15 +639,24 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
         print(f"[size] enforcing max-envelope {_size_constraint['max_extent_mm']} mm "
               f"(from user-stated '{_size_constraint['source']}').")
 
+    host_env = {
+        "FORGECAD_RUN_LABEL": _safe,
+        "FORGECAD_RUN_ID": _safe,
+        "FORGECAD_LIVE_TRACE": os.environ.get("FORGECAD_LIVE_TRACE", "1"),
+    }
+    if os.environ.get("RLM_MODEL_API_KEY"):
+        host_env["RLM_MODEL_API_KEY"] = os.environ["RLM_MODEL_API_KEY"]
+
     mcp_servers = {
         "host_tools": {
             "command": mcp_python,
             "args": [str(Path(__file__).parent / "tools" / "host_mcp.py")],
+            "env": host_env,
         },
         "geometry_kernel": {
             "command": mcp_python,
             "args": [str(Path(__file__).parent / "cad_kernel" / "geometry_server.py")],
-            # secret (token signing) + immutable intent + creds for the host-side fidelity critic.
+            # secret (token signing) + immutable intent + per-run paths (concurrent-safe)
             "env": geom_env,
         },
     }
@@ -744,7 +772,12 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
     # Render + export (only after PASS)
     # ==========================================
     base = f"output_{plan_dict.get('title', 'untitled').replace(' ', '_')[:60]}"
-    render_dir = Path(os.environ.get("FORGECAD_RENDER_DIR") or (Path(__file__).parent / "renders")); render_dir.mkdir(exist_ok=True)
+    # Prefer thread-local paths set at run start (concurrent-safe)
+    _tls = getattr(run_pipeline, "_tls", None)
+    render_dir = Path(getattr(_tls, "render_dir", None)
+                      or os.environ.get("FORGECAD_RENDER_DIR")
+                      or (Path(__file__).parent / "renders"))
+    render_dir.mkdir(parents=True, exist_ok=True)
     rendered = None
     try:
         rendered = render_mod.render_solid(solid, str(render_dir / f"{base}.png"))
@@ -752,7 +785,10 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
     except Exception as e:
         print(f"Render warning (non-fatal): {e}")
 
-    export_dir = Path(os.environ.get("FORGECAD_EXPORT_DIR") or (Path(__file__).parent / "exports")); export_dir.mkdir(parents=True, exist_ok=True)
+    export_dir = Path(getattr(_tls, "export_dir", None)
+                      or os.environ.get("FORGECAD_EXPORT_DIR")
+                      or (Path(__file__).parent / "exports"))
+    export_dir.mkdir(parents=True, exist_ok=True)
     import cadquery as cq
     try:
         cq.exporters.export(solid, str(export_dir / f"{base}.stl"))
@@ -800,6 +836,25 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
     print(f"Steps: {len(build_result['steps'])}  Verdict: {verify_report['verdict']}  Trust: {trust_tier}")
     print("Product PASS requires human review (STL + render + report) in the UI.")
     print(f"Usage: {result.get('usage')}")
+    usage_summary = None
+    try:
+        import billing as _billing
+        usage_summary = _billing.usage_from_rlm_result(result.get("usage"))
+        _note = usage_summary.get("note") or ""
+        _extra = (" — " + _note) if _note else ""
+        print(
+            f"Est. cost: ${usage_summary.get('est_cost')} "
+            f"(model={usage_summary.get('model')}{_extra})"
+        )
+        try:
+            from temporal_harness import tracer
+            rid = os.environ.get("FORGECAD_RUN_LABEL") or os.environ.get("FORGECAD_RUN_ID")
+            tracer.emit(rid, "usage_summary", detail=usage_summary,
+                        tool="rlm_usage")
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"billing estimate skipped: {e}")
     if log_file and os.path.exists(log_file):
         print("\n" + "=" * 40 + "\nEXECUTION TRACE\n" + "=" * 40)
         try:
@@ -824,6 +879,9 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
             str(export_dir / f"{base}.cq.py")
         ],
         "log_file": log_file,
+        "usage": result.get("usage"),
+        "usage_summary": usage_summary,
+        "user_id": os.environ.get("FORGECAD_USER_ID"),
     }
 
 
@@ -856,8 +914,15 @@ def _best_effort_salvage(plan_dict, trust_tier=None):
         if vrep.get("verdict") != "PASS":
             return None  # only salvage sound + coherent geometry — never a broken artifact
         base = "besteffort_" + str(plan_dict.get("title", "untitled")).replace(" ", "_")[:50]
-        export_dir = Path(os.environ.get("FORGECAD_EXPORT_DIR") or (Path(__file__).parent / "exports")); export_dir.mkdir(parents=True, exist_ok=True)
-        render_dir = Path(os.environ.get("FORGECAD_RENDER_DIR") or (Path(__file__).parent / "renders")); render_dir.mkdir(parents=True, exist_ok=True)
+        _tls = getattr(run_pipeline, "_tls", None)
+        export_dir = Path(getattr(_tls, "export_dir", None)
+                          or os.environ.get("FORGECAD_EXPORT_DIR")
+                          or (Path(__file__).parent / "exports"))
+        render_dir = Path(getattr(_tls, "render_dir", None)
+                          or os.environ.get("FORGECAD_RENDER_DIR")
+                          or (Path(__file__).parent / "renders"))
+        export_dir.mkdir(parents=True, exist_ok=True)
+        render_dir.mkdir(parents=True, exist_ok=True)
         outs = []
         try:
             import cadquery as cq

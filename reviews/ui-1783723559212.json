@@ -1,0 +1,59 @@
+{
+  "run_key": "ui-1783723559212",
+  "prompt": "design a school bag",
+  "title": "School Bag",
+  "geometry_status": "PASS",
+  "geometry_checks": [
+    {
+      "detail": "volume = 15151185.3864 mm^3",
+      "name": "positive_volume",
+      "passed": true
+    },
+    {
+      "detail": "all 7 part(s) individually sound (each one connected body)",
+      "name": "parts_sound",
+      "passed": true
+    },
+    {
+      "detail": "all 7 part(s) form ONE connected object (touch within 0.5mm)",
+      "name": "assembly_coherent",
+      "passed": true
+    },
+    {
+      "detail": "no two parts interpenetrate (contacts are flush)",
+      "name": "no_interpenetration",
+      "passed": true
+    },
+    {
+      "detail": "model's largest extent 488.9 mm vs limit 517.5 mm (from '45 cm')",
+      "name": "size_envelope",
+      "passed": true
+    }
+  ],
+  "fidelity_status": null,
+  "fidelity_notes": null,
+  "fidelity_missing": [],
+  "trust_tier": "needs_review",
+  "verdict": "PASS",
+  "render_paths": [
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783723559212/output_School_Bag.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783723559212/solid-f995e67e.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783723559212/solid-c60a1422.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783723559212/solid-63bf8dfe.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783723559212/solid-1896051e.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783723559212/solid-5e8855a4.png"
+  ],
+  "export_paths": [
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783723559212/output_School_Bag.stl",
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783723559212/output_School_Bag.step",
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783723559212/output_School_Bag.handoff.json",
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783723559212/output_School_Bag.cq.py"
+  ],
+  "log_file": "/Users/makumar/Documents/forgecad_v5/logs/geometry_planning_2026-07-10T22-46-14-407Z.jsonl",
+  "review_reasons": [
+    "trust_tier=needs_review (not auto-certified)"
+  ],
+  "human_status": "pending",
+  "created_at": 1783723916.249863,
+  "updated_at": 1783723916.249863
+}

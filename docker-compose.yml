@@ -1,0 +1,98 @@
+# ForgeCAD production-ish stack (isolated network; no shared :7233 with host GAH).
+#
+#   docker compose up --build
+#
+# Services:
+#   temporal      — Temporal server (auto-setup)
+#   temporal-ui   — Web UI :8080 (host 8234)
+#   worker        — ForgeCAD Temporal worker (RLM + CAD)
+#   ui            — ForgeCAD HTTP UI :8765
+#
+# Requires .env with RLM_MODEL_API_KEY (and optional RLM_MODEL_BASE_URL).
+
+services:
+  postgresql:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_PASSWORD: temporal
+      POSTGRES_USER: temporal
+    volumes:
+      - forgecad_pg:/var/lib/postgresql/data
+    networks: [forgecad]
+
+  temporal:
+    image: temporalio/auto-setup:1.25.2
+    depends_on: [postgresql]
+    environment:
+      - DB=postgres12
+      - DB_PORT=5432
+      - POSTGRES_USER=temporal
+      - POSTGRES_PWD=temporal
+      - POSTGRES_SEEDS=postgresql
+    ports:
+      - "7234:7233"
+    networks: [forgecad]
+
+  temporal-ui:
+    image: temporalio/ui:2.31.2
+    depends_on: [temporal]
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - TEMPORAL_CORS_ORIGINS=http://localhost:8765
+    ports:
+      - "8234:8080"
+    networks: [forgecad]
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on: [temporal]
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - TEMPORAL_NAMESPACE=default
+      - TEMPORAL_TASK_QUEUE=forgecad
+      - FORGECAD_WORKER_THREADS=${FORGECAD_WORKER_THREADS:-2}
+      - FORGECAD_MAX_CONCURRENT_RUNS=${FORGECAD_MAX_CONCURRENT_RUNS:-4}
+      - FORGECAD_LIVE_TRACE=1
+      - RLM_MODEL_API_KEY=${RLM_MODEL_API_KEY}
+      - RLM_MODEL_BASE_URL=${RLM_MODEL_BASE_URL:-}
+      - PYTHONPATH=/app
+    volumes:
+      - ./exports:/app/exports
+      - ./renders:/app/renders
+      - ./logs:/app/logs
+      - ./sessions:/app/sessions
+      - ./reviews:/app/reviews
+    command: ["python", "-m", "temporal_harness.worker"]
+    networks: [forgecad]
+
+  ui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on: [worker]
+    environment:
+      - TEMPORAL_ADDRESS=temporal:7233
+      - FORGECAD_UI_PORT=8765
+      - FORGECAD_MAX_CONCURRENT_RUNS=${FORGECAD_MAX_CONCURRENT_RUNS:-4}
+      - FORGECAD_LIVE_TRACE=1
+      - RLM_MODEL_API_KEY=${RLM_MODEL_API_KEY}
+      - RLM_MODEL_BASE_URL=${RLM_MODEL_BASE_URL:-}
+      - PYTHONPATH=/app
+    ports:
+      - "8765:8765"
+    volumes:
+      - ./exports:/app/exports
+      - ./renders:/app/renders
+      - ./logs:/app/logs
+      - ./sessions:/app/sessions
+      - ./reviews:/app/reviews
+    command: ["python", "ui_server.py"]
+    networks: [forgecad]
+
+networks:
+  forgecad:
+
+volumes:
+  forgecad_pg:

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Single entrypoint for ForgeCAD production-ish local stack.
+#   ./scripts/forgecad up | down | status | run "prompt"
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+exec "${PYTHON:-$ROOT/.venv/bin/python}" "$ROOT/scripts/forgecad_cli.py" "$@"

@@ -10,17 +10,16 @@ The problem statement (`docs/AI_Harness_ForgeCAD_Magazine.html`) is explicit tha
 record **coarse workflow stages, not every primitive call** — otherwise the event history explodes
 and orchestration gets confused with geometry execution. So we split responsibilities:
 
-1. **Temporal (durable orchestration spine)** — `workflows.py` / `activities.py` / `worker.py` /
-   `run.py`. Records ~3 **coarse stages** per run: `Clarify → Build/Verify/Export → Ingest`. Gives
-   you durable recovery (a worker crash mid-run resumes), automatic retries, and a complete audit
-   trail of every run in the Temporal Web UI. Needs `temporalio` + a local dev server. **OFF by default.**
+1. **Temporal (durable orchestration spine)** — coarse stages per run:
+   `create_run → clarify? → run_pipeline (heartbeats with tool/verdict) → export_finalize → ingest`.
+   Fine RLM steps are **not** Temporal activities (history explosion). Heartbeats + `tracer.emit`
+   give live progress. Needs `temporalio` + a Temporal server. Prefer `./scripts/forgecad up`
+   (ports 7234/8234 by default).
 
 2. **Trace / evidence store (the learning data)** — `trace_store.py` (SQLite) + `ingest.py` +
-   `analytics.py` + `tracer.py`. The fine-grained record: every run + every build/verify event
-   (verdict, failing checks, fidelity, token, primitives used, token spend). It is mined from
-   ForgeCAD's existing `logs/` + `sessions/` + `exports/` with **zero engine changes**, and is the
-   substrate for the "trace flywheel" — seeing where the system loses and whether it improves over
-   time. Pure stdlib `sqlite3`; works with **no temporalio installed**.
+   `analytics.py` + **live `tracer.emit`** from `geometry_server` / `host_mcp`. Fine-grained:
+   every BVR, compile_joints, validate_plan, load_skill, etc. Also mined post-hoc from JSONL.
+   Pure stdlib `sqlite3`; works with **no temporalio installed**.
 
 ## Quick start — the offline trace/analytics layer (no Temporal needed)
 
@@ -40,7 +39,8 @@ counted as failures.)
 # 1. install the extra dependency (kept out of the core requirements)
 pip install -r temporal_harness/requirements.txt
 
-# 2. start a local Temporal dev server (Web UI: http://localhost:8233)
+# 2. Prefer: ./scripts/forgecad up  (Temporal gRPC :7234, Web UI :8234)
+#    Avoid foreign stacks on :7233 — dual servers cause zombie workflows.
 temporal server start-dev
 
 # 3. run a worker (hosts the workflow + activities; needs your model creds + venv)
@@ -52,7 +52,7 @@ PYTHONPATH=. .venv/bin/python -m temporal_harness.run "design a centrifugal comp
 FORGECAD_REFERENCE_IMAGE=/path/ref.png PYTHONPATH=. .venv/bin/python -m temporal_harness.run "design a chair"
 ```
 
-Env knobs: `TEMPORAL_ADDRESS` (default `localhost:7233`), `TEMPORAL_NAMESPACE` (`default`),
+Env knobs: `TEMPORAL_ADDRESS` (default `127.0.0.1:7234` via `ports.py`, shared by UI+worker+CLI), `TEMPORAL_NAMESPACE` (`default`),
 `TEMPORAL_TASK_QUEUE` (`forgecad`), `FORGECAD_TRACE_DB` (trace SQLite path),
 `FORGECAD_COST_IN_PER_MTOK` / `FORGECAD_COST_OUT_PER_MTOK` (optional cost rates).
 

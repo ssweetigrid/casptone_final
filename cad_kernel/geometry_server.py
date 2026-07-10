@@ -132,6 +132,16 @@ def _new_id():
     return "solid-" + uuid.uuid4().hex[:8]
 
 
+def _trace_bvr(event_type, **kw):
+    """Fail-open live trace for build_verify_render (never affects geometry)."""
+    try:
+        from temporal_harness import tracer
+        tracer.emit(tracer.current_run_id(), event_type, **kw)
+    except Exception:
+        pass
+
+
+
 def _record_and_advise(plan_hash: str, failing_checks: list, verdict_pass: bool) -> str:
     """Update the ledger with this attempt's outcome and return a structured next_action
     string. `failing_checks` is the list of failing check names (empty on PASS)."""
@@ -280,6 +290,8 @@ def _build_verify_render_impl(plan: dict, declared_bbox: list = None,
     """Implementation shared by build_verify_render and its alias. (render_format is accepted and
     IGNORED — deterministic tolerance for an observed model mistake; the format is fixed host-side.)"""
     plan_hash = canonical_plan_hash(plan)
+    _trace_bvr("bvr_start", tool="build_verify_render",
+               detail={"title": (plan or {}).get("title"), "assembly_kind": (plan or {}).get("assembly_kind")})
 
     # A1 (host-enforced): validate against the SAME GeometryPlan contract the FINAL gate uses,
     # IN-LOOP. Otherwise the loop builds a raw dict that may "pass geometry" yet be un-FINAL-able
@@ -294,8 +306,11 @@ def _build_verify_render_impl(plan: dict, declared_bbox: list = None,
             hint = (" A pattern fuses/cuts into ONE body (operation join/cut/intersect); for "
                     "SEPARATE repeated parts (e.g. casters), use explicit per-instance steps each "
                     "`attach`-ed to its target — do NOT pattern separate bodies.")
-        return {"stage": "validate", "ok": False, "errors": _schema_errors,
+        out_inv = {"stage": "validate", "ok": False, "errors": _schema_errors,
                 "next_action": f"SCHEMA INVALID — fix before building: {detail}.{hint} {na}"}
+        _trace_bvr("bvr_result", tool="build_verify_render", verdict="FAIL",
+                   failing_checks=["schema_invalid"], detail={"stage": "validate"})
+        return out_inv
 
     res = kernel.build_plan(plan)
     if not res["ok"]:
@@ -306,8 +321,11 @@ def _build_verify_render_impl(plan: dict, declared_bbox: list = None,
         # C2: lead next_action with the concrete, design-level build error (e.g. a
         # GeometryCombineError) so the actionable FIX reaches the agent, not just the generic ledger.
         na = f"BUILD FAILED: {err}\n{na}" if err else na
-        return {"stage": "build", "ok": False, "steps": res["steps"],
+        out_b = {"stage": "build", "ok": False, "steps": res["steps"],
                 "failed_step": fs, "error": err, "next_action": na}
+        _trace_bvr("bvr_result", tool="build_verify_render", verdict="FAIL",
+                   failing_checks=failing, detail={"stage": "build", "error": str(err)[:400] if err else None})
+        return out_b
 
     solid = res["solid"]
     meta = res.get("meta", {})
@@ -338,6 +356,10 @@ def _build_verify_render_impl(plan: dict, declared_bbox: list = None,
                                 size_constraint=_size_constraint)
     geom_pass = v["verdict"] == "PASS"
     failing = [c["name"] for c in v.get("checks", []) if not c.get("passed")]
+    # live timeline (fail-open)
+    _trace_bvr("bvr_verify", tool="build_verify_render",
+               verdict=v.get("verdict"), failing_checks=failing,
+               detail={"stage": "verify"})
 
     measured_bbox = v.get("measured_bbox")
     out = {"stage": "verify", "solid_id": sid, "verdict": v["verdict"],
@@ -513,6 +535,15 @@ def _build_verify_render_impl(plan: dict, declared_bbox: list = None,
         if secret:
             out[TOKEN_FIELD] = make_token(secret, plan)
             out["token"] = out[TOKEN_FIELD]  # A3: alias key — the agent sometimes reads ["token"]
+            _trace_bvr("bvr_result", tool="build_verify_render", verdict="PASS",
+                       token_minted=True, failing_checks=[],
+                       detail={"trust_tier": out.get("trust_tier")})
+        else:
+            _trace_bvr("bvr_result", tool="build_verify_render", verdict="PASS",
+                       token_minted=False, detail={"note": "no SECRET; token not minted"})
+    else:
+        _trace_bvr("bvr_result", tool="build_verify_render", verdict="FAIL",
+                   failing_checks=failing, detail={"stage": "verify"})
     return out
 
 
