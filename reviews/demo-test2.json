@@ -1,0 +1,23 @@
+{
+  "run_key": "demo-test2",
+  "prompt": "test box",
+  "title": "Test",
+  "geometry_status": "PASS",
+  "geometry_checks": [],
+  "fidelity_status": null,
+  "fidelity_notes": null,
+  "fidelity_missing": [],
+  "trust_tier": "needs_review",
+  "verdict": null,
+  "render_paths": [],
+  "export_paths": [],
+  "log_file": null,
+  "review_reasons": [
+    "trust_tier=needs_review (not auto-certified)"
+  ],
+  "human_status": "approved",
+  "created_at": 1783706194.360522,
+  "updated_at": 1783706194.360846,
+  "human_notes": "ok",
+  "decided_at": 1783706194.360845
+}

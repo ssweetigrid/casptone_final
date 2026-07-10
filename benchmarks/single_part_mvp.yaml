@@ -1,0 +1,42 @@
+# Single-part MVP benchmark suite — fixed prompt catalog for measurement.
+# Success is measured live (not hardcoded). Multi-part is intentionally excluded
+# so the 5-minute / 80% first-pass claims stay honest.
+#
+# Targets (from product MVP):
+#   first_pass_rate > 0.80
+#   mean_repair_iters < 2
+#   p50_duration_s < 300
+#   silent_geometry_failures = 0
+
+name: single_part_mvp
+targets:
+  first_pass_rate: 0.80
+  mean_repair_iters: 2.0
+  p50_duration_s: 300
+  silent_geometry_failures: 0
+
+prompts:
+  - id: filleted_box
+    prompt: "a filleted box 80mm long, 50mm wide, 30mm tall with 4mm edge fillets"
+    class: primitive_box
+  - id: hollow_cylinder
+    prompt: "a hollow cylinder outer diameter 40mm, wall thickness 3mm, height 60mm"
+    class: tube
+  - id: mounting_flange
+    prompt: "a circular mounting flange 60mm outer diameter, 20mm thick, with a 25mm center hole"
+    class: flange
+  - id: simple_cup
+    prompt: "a simple open cup 50mm outer diameter, 60mm tall, 2mm wall, flat bottom"
+    class: revolve_shell
+  - id: rectangular_plate
+    prompt: "a flat rectangular plate 100mm by 60mm by 4mm thick"
+    class: plate
+  - id: hex_prism
+    prompt: "a hexagonal prism 20mm across flats and 40mm tall"
+    class: prism
+  - id: dome_cap
+    prompt: "a solid dome 30mm radius sitting on a flat base circle"
+    class: dome
+  - id: stepped_shaft
+    prompt: "a stepped shaft: 10mm diameter for 30mm length then 16mm diameter for 20mm length, coaxial"
+    class: shaft

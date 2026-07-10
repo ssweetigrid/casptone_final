@@ -1,0 +1,256 @@
+{
+  "n_handoffs": 27,
+  "geometry_ok_rate": 1.0,
+  "token_rate": 1.0,
+  "single_solid_n": 10,
+  "single_solid_ok_rate": 1.0,
+  "assembly_n": 17,
+  "assembly_ok_rate": 1.0,
+  "silent_geometry_failures": 0,
+  "note": "Capability = delivered host-tokened exports. Not the same as MVP first-pass latency scorecard.",
+  "items": [
+    {
+      "run_dir": "forgecad-ui-1783705370",
+      "title": "Table Fan",
+      "assembly_kind": "assembly",
+      "feature_count": 3,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783703745",
+      "title": "Mini Cooper Concept",
+      "assembly_kind": "assembly",
+      "feature_count": 10,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783700611",
+      "title": "Helicopter Model",
+      "assembly_kind": "assembly",
+      "feature_count": 16,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783698763",
+      "title": "Centrifugal Fan Impeller",
+      "assembly_kind": "single_solid",
+      "feature_count": 3,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783698178",
+      "title": "Impeller",
+      "assembly_kind": "single_solid",
+      "feature_count": 3,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783689765",
+      "title": "Bicycle Simple",
+      "assembly_kind": "assembly",
+      "feature_count": 7,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783682960",
+      "title": "Standard Adult Bicycle",
+      "assembly_kind": "assembly",
+      "feature_count": 26,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783672660",
+      "title": "Mug",
+      "assembly_kind": "single_solid",
+      "feature_count": 3,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783665476",
+      "title": "Ceramic Mug with Handle",
+      "assembly_kind": "assembly",
+      "feature_count": 3,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783621873",
+      "title": "Cup with Handle",
+      "assembly_kind": "single_solid",
+      "feature_count": 2,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783621206",
+      "title": "Duct Transition Adapter",
+      "assembly_kind": "single_solid",
+      "feature_count": 1,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783620935",
+      "title": "Mounting Flange Assembly",
+      "assembly_kind": "single_solid",
+      "feature_count": 3,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783620769",
+      "title": "Filleted and Shelled Container",
+      "assembly_kind": "single_solid",
+      "feature_count": 1,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783620639",
+      "title": "Flange with Lofted Transition and Neck",
+      "assembly_kind": "single_solid",
+      "feature_count": 3,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783373845",
+      "title": "Foldable 17-inch Laptop Stand",
+      "assembly_kind": "assembly",
+      "feature_count": 12,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783334458",
+      "title": "Turbine Blade with Mounting Root",
+      "assembly_kind": "single_solid",
+      "feature_count": 8,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783183332",
+      "title": "1960s Mini Cooper",
+      "assembly_kind": "assembly",
+      "feature_count": 16,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783174053",
+      "title": "Classic 1960s Mini Cooper",
+      "assembly_kind": "assembly",
+      "feature_count": 14,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783076225",
+      "title": "Modern MINI Cooper 3-Door Hatchback",
+      "assembly_kind": "assembly",
+      "feature_count": 10,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783075839",
+      "title": "Mini Cooper 3-Door Hatchback",
+      "assembly_kind": "assembly",
+      "feature_count": 6,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783074395",
+      "title": "Classic 1960s Mini Cooper",
+      "assembly_kind": "assembly",
+      "feature_count": 11,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783073747",
+      "title": "Mini Cooper Desktop Model",
+      "assembly_kind": "assembly",
+      "feature_count": 6,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783073057",
+      "title": "Test",
+      "assembly_kind": "assembly",
+      "feature_count": 4,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1783071955",
+      "title": "Office Chair",
+      "assembly_kind": "assembly",
+      "feature_count": 13,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1782847050",
+      "title": "Ergonomic Gaming Mouse",
+      "assembly_kind": "assembly",
+      "feature_count": 9,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1782845801",
+      "title": "Planetary Gearbox Assembly",
+      "assembly_kind": "assembly",
+      "feature_count": 17,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    },
+    {
+      "run_dir": "forgecad-ui-1782845075",
+      "title": "Cable Organizer",
+      "assembly_kind": "single_solid",
+      "feature_count": 5,
+      "has_token": true,
+      "has_stl": true,
+      "geometry_ok": true
+    }
+  ]
+}

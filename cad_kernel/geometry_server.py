@@ -148,27 +148,66 @@ def _record_and_advise(plan_hash: str, failing_checks: list, verdict_pass: bool)
     for name in failing_set:
         led["check_streak"][name] = led["check_streak"].get(name, 0) + 1
 
+    # General layout affordance (not product-specific): when connectivity/structure fails,
+    # steer toward host mates/joints instead of more absolute Euler thrash.
+    _LAYOUT_FAILS = {
+        "component_count", "assembly_structure", "assembly_coherent", "parts_sound",
+        "no_interpenetration",
+    }
+    layout_hint = ""
+    if failing_set & _LAYOUT_FAILS:
+        layout_hint = (
+            " LAYOUT: for multi-body designs prefer host layout tools — "
+            "`attach` between named `part`s, or host_tools.compile_joints / compile_member "
+            "(load_skill('joints')). Do not invent tube Euler; do not dump all features under "
+            "one part= name. Each rigid body = its own part (or one fused single_solid)."
+        )
+
     if verdict_pass:
-        return ("verdict PASS — this plan is sound + right-sized. Embed the returned "
+        return ("verdict PASS — this plan is sound + coherent. Embed the returned "
                 f"'{TOKEN_FIELD}' into THIS exact plan dict and FINAL it. Do not modify the "
                 "plan after verifying, or the token will no longer match.")
+
+    # Build/fuse thrash is the #1 multi-part time sink (thin join wires, grille bars, etc.).
+    # Host steers strategy change after 2+ similar build failures — not product-specific recipes.
+    build_fails = [n for n in failing_set if str(n).startswith("build_failure")]
+    fuse_streak = max((led["check_streak"].get(n, 0) for n in build_fails), default=0)
+    fuse_hint = ""
+    if fuse_streak >= 2 or any("build_failure" in str(n) for n in failing_set):
+        if fuse_streak >= 2:
+            fuse_hint = (
+                " FUSE/BUILD THRASH: stop re-trying the same join/fuse of thin features. "
+                "Pivot: (1) assembly_kind='assembly' + attach between named parts (no boolean for "
+                "contact-only mates), (2) host_tools.compile_joints / compile_member for frames/"
+                "axles, (3) replace thin multi-wire grilles/cages with a few thicker solid rings/"
+                "disks or fewer spokes, (4) pattern only with operation join/cut into ONE body — "
+                "never pattern separate free bodies. If you already have a sound simpler candidate, "
+                "embed its token and FINAL; record detail gaps in assumptions."
+            )
+        elif fuse_streak == 1:
+            fuse_hint = (
+                " BUILD tip: GeometryCombineError / dropped-body usually means join/fuse of "
+                "near-tangent or paper-thin solids. Prefer assembly+attach or thicker primitives."
+            )
 
     if same_plan_count >= 2:
         return ("FORBIDDEN MOVE: you re-submitted an IDENTICAL plan that already failed "
                 f"(attempt #{same_plan_count} for the same plan). Re-running an unchanged plan "
                 "cannot change the verdict — you MUST change the geometry (dimensions, "
-                "placement/attach, primitive vs custom) before verifying again.")
+                "placement/attach/joints, primitive vs custom) before verifying again."
+                + layout_hint + fuse_hint)
 
     repeated = sorted(n for n in failing_set if led["check_streak"].get(n, 0) >= 2)
     if repeated:
         return (f"NO-PROGRESS on {repeated}: this/these check(s) have now failed across "
                 f"{max(led['check_streak'][n] for n in repeated)} attempts. Stop repeating the "
-                "same kind of fix — pivot strategy (primitive<->custom, a different "
-                "decomposition, reconcile declared dims to the measured bbox), or FINAL your "
-                "best sound candidate and record the residual issue in 'assumptions'.")
+                "same kind of fix — pivot strategy (attach/compile_joints, primitive<->custom, a "
+                "different decomposition, reconcile declared dims to the measured bbox), or FINAL "
+                "your best sound candidate and record the residual issue in 'assumptions'."
+                + layout_hint + fuse_hint)
 
     return ("first/new failure for these checks — read report['checks'], fix the cited "
-            "GEOMETRIC cause, and re-verify.")
+            "GEOMETRIC cause, and re-verify." + layout_hint + fuse_hint)
 
 
 def _validate_plan_schema(plan: dict):
@@ -481,20 +520,20 @@ def _build_verify_render_impl(plan: dict, declared_bbox: list = None,
 def build_verify_render(plan: dict, declared_bbox: list = None,
                         expected_components: int = None, render: bool = True,
                         render_format: str = None) -> "ToolResult":
-    """Build -> verify (geometry + assembly COHERENCE) -> render -> FIDELITY critique (advisory).
+    """Build → verify (geometry + COHERENCE) → render → FIDELITY critique (advisory).
 
-    The verification_token is minted when the result is (a) geometrically sound AND (b) ONE
-    coherent object (single_solid = one fused body; assembly = every part sound AND all parts form
-    one connected, contact-touching cluster). A vision critique then GRADES the form against the
-    ORIGINAL request and sets `trust_tier` ('certified' if it looks right, else 'needs_review') —
-    this is ADVISORY: it never blocks the token or flips the verdict, so a sound+coherent model is
-    always deliverable (you may FINAL it, or refine toward 'certified'). The token is the ONLY way
-    to FINAL; copy the returned 'verification_token' verbatim into the plan. `declared_bbox`/
-    `expected_components` are derived from the plan automatically — you do not need to pass them
-    (`render_format` is accepted but ignored). The plan is also schema-validated first; an invalid
-    plan is returned with stage='validate' and no token. Read `next_action` every time: it gives
-    escalating, geometry-aware guidance (incl. which part is disconnected or which feature is
-    missing)."""
+    Token is minted only when geometrically sound AND coherent:
+      • single_solid: exactly ONE fused connected component
+      • assembly: ≥2 named `part` groups preferred; EACH part is ONE connected body (no floating
+        islands under one part= tag); all parts form ONE contact cluster. A sole part-group is
+        reclassified to single-body component_count (vacuous assembly cannot hide debris).
+    Fidelity GRADES form and sets trust_tier ('certified' only if form not rejected; else
+    'needs_review') — ADVISORY for the token (sound+coherent remains deliverable). Copy
+    verification_token verbatim to FINAL. On FAIL, read next_action + report.checks; if plan has
+    joint meta (_joints), also joint_reports / part_frames. Multi-part layout: prefer attach or
+    host_tools.compile_joints over absolute Euler. Schema is validated first (stage=validate on
+    invalid). declared_bbox/expected_components derived from plan; render_format ignored.
+    """
     return ToolResult(**_build_verify_render_impl(plan, declared_bbox, expected_components, render, render_format))
 
 

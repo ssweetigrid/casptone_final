@@ -1,10 +1,11 @@
 # SKILL: joint-centric layout (load with `load_skill("joints")`)
 
-Use this for **any multi-part design** where parts must meet in space (furniture, vehicles,
-frames/trusses, shafts+wheels, peg-in-hole, mug+handle, laptop stands, flanges, gearboxes…).
+**DEFAULT multi-part LAYOUT path** for any design where rigid pieces must meet in space
+(furniture, vehicles, frames/trusses, shafts+wheels, peg-in-hole, mug+handle, laptop stands,
+flanges, gearboxes…). Prefer this over inventing absolute Euler or baking all world coords only
+inside custom `code_sketch` (custom is for local freeform shape, not layout).
 
-This is **layout**, not freeform shape authoring. CadQuery KB is for *how to make a local solid*.
-Joints are for *how parts meet*. Host tools own the pose math — do **not** hand-roll Euler for tubes.
+CadQuery KB = *how to make a local solid*. Joints = *how parts meet*. Host owns pose math.
 
 ## Tools (host_tools MCP)
 ```python

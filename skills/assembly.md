@@ -2,28 +2,32 @@
 
 Use this ONLY when a design is too large to reason about as a single plan (many distinct
 parts, each non-trivial). For anything a single plan can handle, do NOT recurse — the flat
-stateful loop in core.md is faster and simpler.
+layout-first loop in core.md + `load_skill("joints")` is faster and simpler.
+
+## Critical contract (root vs children)
+- **Root owns LAYOUT** — construction nodes, joints, or cross-part `attach` / `compile_joints`.
+- **Children own LOCAL SOLID only** — dimensions and primitive/custom shape for ONE part.
+  Children must NOT invent world poses for neighbouring parts. Prefer returning a part-def
+  dict `{primitive_type, parameters, local_axis, rationale}` (or a single-part plan at origin)
+  that the root places via joints/merge.
+- `merge_subplans` is **bookkeeping** (names, sequence_ids, rewiring). It does not invent layout.
 
 ## The tree
-You (the root) are the assembler. Each child owns ONE part and proves it sound on its own.
+You (the root) are the assembler. Each child builds ONE part's local geometry.
 
-1. **Decompose into parts.** Identify the major parts (e.g. chair: seat, back, column, base,
-   casters). For each, write a short spec: what it is, its key dimensions, and how it connects
-   to the others (which face mates to which).
+1. **Decompose into parts + layout sketch.** Major parts (e.g. chair: seat, back, column, base,
+   casters) AND how they meet (faces/joints). Optionally author the joint graph first.
 
-2. **Spawn one child per part — pass tools + MCP EXPLICITLY.** Sub-agents inherit nothing, so
-   every call must re-pass the geometry tools and servers:
+2. **Spawn one child per part — pass tools + MCP EXPLICITLY.** Sub-agents inherit nothing:
 
    ```repl
    seat = await llm_query(
-       {"part": "seat", "spec": seat_spec},
-       instruction=("Build ONLY this part. Draft a GeometryPlan for it, validate_plan it, then "
-                    "build_verify_render it (expected_components=1) until verdict==PASS. Return "
-                    "the validated plan dict via FINAL. Do not build the rest of the assembly."),
+       {"part": "seat", "spec": seat_spec},  # include instruction INSIDE context (no instruction= kw)
        tools=[get_primitives_library],
        mcp=["host_tools", "geometry_kernel"],
        schema={"type": "object"},
    )
+   # Context should tell the child: build ONLY local solid at origin / part-def; no world assembly.
    ```
 
    Run independent parts in PARALLEL for speed:

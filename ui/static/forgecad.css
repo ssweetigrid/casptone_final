@@ -308,6 +308,14 @@ details pre, details .box { margin: 0; border: none; border-radius: 0; max-heigh
 }
 .toolbar button { margin-top: 0; padding: 7px 12px; font-size: 12px; }
 
+.tab-btn.active {
+  border-color: var(--accent) !important;
+  color: var(--accent) !important;
+  background: var(--accent-glow) !important;
+}
+.trace-scroll { scroll-behavior: auto; }
+.section-card h2 { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
 /* —— Gallery —— */
 .imgs { display: flex; flex-wrap: wrap; gap: 10px; }
 .imgs img, .gallery-grid img {

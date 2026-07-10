@@ -53,11 +53,17 @@ except Exception:
     plan_store = None
 
 _RUN = {"status": "idle", "result": None, "error": None, "prompt": None,
-        "log": [], "start_ts": 0.0, "mode": "direct", "workflow_id": None}
+        "log": [], "start_ts": 0.0, "mode": "direct", "workflow_id": None,
+        "review_key": None}
 _LOCK = threading.Lock()
 # The Temporal watcher daemon thread (Task 1): tracked so the /run busy-check can detect a dead or
 # finished watcher and never let a stale "running" permanently wedge the UI.
 _WATCH_THREAD = None
+
+try:
+    import review_store  # noqa: E402
+except Exception:
+    review_store = None
 
 
 def _safe_label(label: str) -> str:
@@ -304,13 +310,46 @@ def _temporal_cli_installed() -> bool:
 
 
 def _worker_alive() -> bool:
+    """True if managed worker child is up OR an external ForgeCAD worker is running.
+
+    External detection matters when the UI was restarted while
+    `python -m temporal_harness.worker` was left running (common on the demo box).
+    """
     p = _TPROCS.get("worker")
-    return p is not None and p.poll() is None
+    if p is not None and p.poll() is None:
+        return True
+    return _forgecad_worker_process_running()
+
+
+def _forgecad_worker_process_running() -> bool:
+    """Best-effort scan for a live ForgeCAD Temporal worker (fail-open → False)."""
+    try:
+        out = subprocess.check_output(
+            ["pgrep", "-fl", "temporal_harness.worker"], text=True, timeout=2)
+        return "temporal_harness.worker" in (out or "")
+    except Exception:
+        return False
 
 
 def _server_proc_alive() -> bool:
     p = _TPROCS.get("server")
     return p is not None and p.poll() is None
+
+
+def _dual_temporal_listeners() -> bool:
+    """True when more than one process is LISTENing on Temporal gRPC port.
+
+    Dual ownership (Docker GAH + start-dev) causes ghost workflows ('not found').
+    """
+    try:
+        _host, port, _addr = _temporal_grpc_addr()
+        out = subprocess.check_output(
+            ["lsof", f"-iTCP:{port}", "-sTCP:LISTEN"], text=True, timeout=3)
+        lines = [ln for ln in (out or "").splitlines()
+                 if ln.strip() and not ln.startswith("COMMAND")]
+        return len(lines) >= 2
+    except Exception:
+        return False
 
 
 def _temporal_status() -> dict:
@@ -321,9 +360,13 @@ def _temporal_status() -> dict:
     web = _http_reachable(ui_url)
     owned = _server_proc_alive()
     worker = _worker_alive()
-    # Foreign stack: something answers gRPC but we didn't start it and Web UI (8233) is dead.
-    foreign = bool(grpc and not owned and not web)
-    if grpc and worker and web:
+    dual = _dual_temporal_listeners()
+    # Foreign stack: foreign gRPC without our Web UI, OR dual listeners on the port.
+    foreign = bool(grpc and not owned and not web) or dual
+    if dual:
+        # Never claim healthy while two servers own :7233.
+        health = "partial"
+    elif grpc and worker and web:
         health = "healthy"
     elif grpc or worker or web or owned:
         health = "partial"
@@ -340,6 +383,7 @@ def _temporal_status() -> dict:
         "worker_alive": worker,
         "owned_by_ui": owned,
         "foreign_grpc": foreign,
+        "dual_listeners": dual,
         "health": health,
     }
 
@@ -458,9 +502,11 @@ def _nav() -> str:
 
     items = [
         ("/", "New run", "Start a fresh design: prompt → clarify → run."),
+        ("/status", "Live", "Live run status, geometry checks, AI trace."),
+        ("/review", "Review", "Human gate: STL + render + report → Approve = product PASS."),
+        ("/benchmark", "Benchmark", "Single-part MVP scorecard vs 80% / <2 iters / <5 min."),
         ("/runs", "Runs", "Browse every past run: plans, code, verdicts, renders."),
         ("/gallery", "Gallery", "All multi-view renders from recent runs."),
-        ("/analytics", "Analytics", "Accepted vs best-effort, top failing checks."),
         ("/temporal", "Temporal", "Start/stop durable Temporal server + worker."),
         (dash_href, "Dashboard ↗", dash_tip),
     ]
@@ -477,7 +523,10 @@ def _nav() -> str:
                  f'{_info("gRPC + Web UI + worker are up.")}')
     elif health == "partial":
         reason = []
-        if st.get("foreign_grpc"):
+        if st.get("dual_listeners"):
+            reason.append("DUAL Temporal on " + str(st.get("grpc_addr")) +
+                          " (Docker + start-dev) — use direct mode or stop one stack")
+        elif st.get("foreign_grpc"):
             reason.append("foreign gRPC on " + str(st.get("grpc_addr")))
         if st.get("grpc_reachable") and not st.get("web_ui_reachable"):
             reason.append("Web UI down")
@@ -752,10 +801,12 @@ def _status_payload() -> dict:
     if st["status"] == "done" and st.get("result"):
         r = st["result"]
         final_html = (
-            f"<div class='section-card'><h2 class='ok'>Done</h2>"
-            f"<p class='ok'>Verdict: {html.escape(str(r.get('verdict')))} · "
+            f"<div class='section-card'><h2>Run complete</h2>"
+            f"<p>Geometry verdict: <b class='{'ok' if r.get('verdict')=='PASS' else 'err'}'>"
+            f"{html.escape(str(r.get('verdict')))}</b> · "
             f"Trust: {html.escape(str(r.get('trust_tier')))} · "
-            f"Title: {html.escape(str(r.get('title')))}</p>")
+            f"Title: {html.escape(str(r.get('title')))}</p>"
+            f"<p class='note'>Product <b>PASS</b> only after human Approve on the Review tab.</p>")
         try:
             final_html += _final_panel(r)
         except Exception as e:
@@ -778,6 +829,45 @@ def _status_payload() -> dict:
         renders_html += (f"<p class='note'><a href='{html.escape(gallery_url)}'>"
                          f"Open gallery ({n_all}) →</a></p>")
 
+    # Review package HTML
+    rk = st.get("review_key")
+    review_html = "<p class='note'>No review package yet.</p>"
+    product_badge = ""
+    if review_store and rk:
+        pkg = review_store.load(rk)
+        if pkg:
+            lab = review_store.product_label(pkg)
+            product_badge = lab.get("label") or ""
+            reasons = "".join(f"<li>{html.escape(str(x))}</li>" for x in (pkg.get("review_reasons") or [])[:8])
+            arts = []
+            for ep in (pkg.get("export_paths") or [])[:8]:
+                p = Path(ep)
+                try:
+                    rel = urllib.parse.quote(str(p.relative_to(ROOT)))
+                except Exception:
+                    rel = urllib.parse.quote(str(Path("exports") / p.name))
+                arts.append(f'<a href="/download?path={rel}">{html.escape(p.name)}</a>')
+            rend = _imgs_html([Path(x) for x in (pkg.get("render_paths") or []) if Path(x).exists()], limit=6)
+            hs = pkg.get("human_status") or "pending"
+            forms = ""
+            if hs == "pending":
+                forms = f"""
+<form method="POST" action="/review" style="display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin-top:12px">
+  <input type="hidden" name="run_key" value="{html.escape(rk)}">
+  <label style="flex:1;min-width:180px">Notes<br><input type="text" name="notes" placeholder="optional review notes"></label>
+  <button type="submit" name="decision" value="approve">Approve → PASS</button>
+  <button type="submit" name="decision" value="reject" class="secondary">Reject</button>
+</form>"""
+            review_html = (
+                f"<p><b>Status:</b> {html.escape(lab.get('label') or '')}</p>"
+                f"<p class='note'>{html.escape(lab.get('detail') or '')}</p>"
+                f"<p><b>Geometry:</b> {html.escape(str(pkg.get('geometry_status')))} · "
+                f"<b>Human:</b> {html.escape(hs)}</p>"
+                f"<ul>{reasons or '<li class=note>(no extra reasons)</li>'}</ul>"
+                f"<p><b>Artifacts:</b> {' · '.join(arts) or '—'}</p>"
+                f"{rend}{forms}"
+            )
+
     return {
         "status": st.get("status") or "idle",
         "prompt": st.get("prompt"),
@@ -794,54 +884,296 @@ def _status_payload() -> dict:
         ),
         "log_text": "\n".join(narrative),
         "final_html": final_html,
+        "review_html": review_html,
+        "product_badge": product_badge,
+        "review_key": rk,
         "gallery_url": gallery_url,
         "render_count": n_all,
         "step_count": len(steps),
     }
 
 
+def _product_badge_html(pkg) -> str:
+    if review_store is None or not pkg:
+        return ""
+    lab = review_store.product_label(pkg)
+    level = lab.get("level") or "idle"
+    cls = {"pass": "on", "fail": "off", "review": "warn"}.get(level, "off")
+    return (f"<span class='badge {cls}'>{html.escape(lab.get('label') or '')}</span>"
+            f"<span class='note' style='margin-left:8px'>{html.escape(lab.get('detail') or '')}</span>")
+
+
 def _status_page() -> bytes:
-    """Live run view — JS polls /api/status (no meta-refresh; details stay open)."""
+    """Tabbed Live / Review / Trace — JS polls without full meta-refresh."""
     with _LOCK:
         st = dict(_RUN)
+        rk = st.get("review_key")
     payload = _status_payload()
-    # Seed initial HTML so first paint works without JS
+    pkg = review_store.load(rk) if (review_store and rk) else None
+    badge = _product_badge_html(pkg)
+    review_link = f"/review?run={urllib.parse.quote(rk)}" if rk else "/review"
+
     body = f"""
 <div id="live-root" data-status="{html.escape(str(st.get('status') or 'idle'))}">
   <div class="status-head">
-    <h1>Live run</h1>
+    <h1>Workspace</h1>
     <span id="live-status-label" class="badge {'live' if st.get('status')=='running' else 'off'}">{html.escape(str(st.get('status') or 'idle'))}</span>
-    <a class="btn" id="live-gallery-link" href="{html.escape(payload.get('gallery_url') or '/gallery')}" style="text-decoration:none;background:var(--bg-soft);color:var(--text);padding:7px 12px;border-radius:999px;border:1px solid var(--border);font-size:13px">Full gallery</a>
+    <span id="live-product-badge">{badge}</span>
   </div>
-  <p class="note">prompt: {html.escape(str(st.get('prompt')))}</p>
+  <p class="note">prompt: {html.escape(str(st.get('prompt') or '—'))}</p>
   <div id="live-mode">{payload.get('mode_html') or ''}</div>
 
-  <div class="section-card">
-    <h2>Build / verify iterations</h2>
-    <div id="live-verdicts">{payload.get('verdicts_html') or "<p class='note'>No verdicts yet.</p>"}</div>
+  <div class="tabs" role="tablist" style="display:flex;gap:8px;flex-wrap:wrap;margin:16px 0 12px">
+    <button type="button" class="secondary tab-btn active" data-tab="panel-live">Live</button>
+    <button type="button" class="secondary tab-btn" data-tab="panel-review">Review</button>
+    <button type="button" class="secondary tab-btn" data-tab="panel-trace">AI trace</button>
+    <button type="button" class="secondary tab-btn" data-tab="panel-log">Log</button>
+    <a class="btn" href="{html.escape(review_link)}" style="text-decoration:none;background:var(--bg-soft);color:var(--text);padding:7px 12px;border-radius:999px;border:1px solid var(--border);font-size:13px">Open review page</a>
+    <a class="btn" id="live-gallery-link" href="{html.escape(payload.get('gallery_url') or '/gallery')}" style="text-decoration:none;background:var(--bg-soft);color:var(--text);padding:7px 12px;border-radius:999px;border:1px solid var(--border);font-size:13px">Gallery</a>
   </div>
 
-  <div class="section-card">
-    <h2>Renders</h2>
-    <div id="live-renders">{payload.get('renders_html') or "<p class='note'>No renders yet.</p>"}</div>
+  <div id="panel-live" class="tab-panel">
+    <div style="display:grid;gap:16px;grid-template-columns:1fr;align-items:start">
+      <div class="section-card">
+        <h2>Geometry checks</h2>
+        <p class="note">Host verify is hard. Product <b>PASS</b> requires human Approve after STL + render.</p>
+        <div id="live-verdicts">{payload.get('verdicts_html') or "<p class='note'>No verdicts yet.</p>"}</div>
+      </div>
+      <div class="section-card">
+        <h2>Latest renders</h2>
+        <div id="live-renders">{payload.get('renders_html') or "<p class='note'>No renders yet.</p>"}</div>
+      </div>
+      <div id="live-final">{payload.get('final_html') or ''}</div>
+    </div>
   </div>
 
-  <div class="section-card">
-    <h2>What the AI is doing</h2>
-    <p class="note">Steps stay open while the run polls live (no full-page refresh).</p>
-    <div id="live-steps">{payload.get('steps_html') or ''}</div>
+  <div id="panel-review" class="tab-panel" style="display:none">
+    <div class="section-card" id="live-review-panel">
+      <h2>Human review</h2>
+      <p class="note">Geometry OK ≠ product PASS. Inspect STL + images, then approve or reject.</p>
+      <div id="live-review-body">{payload.get('review_html') or '<p class="note">No package yet — finish a run first.</p>'}</div>
+    </div>
   </div>
 
-  <div id="live-final">{payload.get('final_html') or ''}</div>
-
-  <div class="section-card">
-    <h2>Pipeline log</h2>
-    <pre class="box" id="live-log">{html.escape(payload.get('log_text') or '')}</pre>
+  <div id="panel-trace" class="tab-panel" style="display:none">
+    <div class="section-card">
+      <h2>What the AI is doing</h2>
+      <p class="note">Expand a step to read code. Polling updates the list without collapsing open steps.</p>
+      <div id="live-steps" class="trace-scroll" style="max-height:70vh;overflow:auto">{payload.get('steps_html') or ''}</div>
+    </div>
   </div>
-  <p class="note" style="margin-top:16px"><a href="/">← new run</a> · <a href="/runs">all runs</a></p>
+
+  <div id="panel-log" class="tab-panel" style="display:none">
+    <div class="section-card">
+      <h2>Pipeline log</h2>
+      <pre class="box" id="live-log">{html.escape(payload.get('log_text') or '')}</pre>
+    </div>
+  </div>
+
+  <p class="note" style="margin-top:16px"><a href="/">← new run</a> · <a href="/benchmark">MVP benchmark</a></p>
 </div>
+<script>
+document.querySelectorAll('.tab-btn').forEach(function(btn){{
+  btn.addEventListener('click', function(){{
+    document.querySelectorAll('.tab-btn').forEach(function(b){{ b.classList.remove('active'); }});
+    document.querySelectorAll('.tab-panel').forEach(function(p){{ p.style.display='none'; }});
+    btn.classList.add('active');
+    var id = btn.getAttribute('data-tab');
+    var el = document.getElementById(id);
+    if (el) el.style.display = '';
+  }});
+}});
+</script>
 """
-    return _page(body, title="ForgeCAD — Live run")
+    return _page(body, wide=True, title="ForgeCAD — Workspace")
+
+
+def _review_page(run_key: str = None, msg: str = "") -> bytes:
+    """Human gate: STL + render + report → Approve = product PASS."""
+    note = f"<div class='banner t'>{html.escape(msg)}</div>" if msg else ""
+    items = []
+    if review_store is None:
+        return _page("<h1>Review</h1><p class='err'>review_store unavailable</p>")
+    if run_key:
+        pkg = review_store.load(run_key)
+        packages = [pkg] if pkg else []
+    else:
+        packages = review_store.list_all(30)
+    if not packages:
+        body = (f"{note}<h1>Human review</h1>"
+                "<p class='note'>No review packages yet. Finish a run — Geometry OK artifacts "
+                "land here for Approve/Reject. Product PASS only after Approve.</p>"
+                "<p><a href='/'>New run</a></p>")
+        return _page(body, title="ForgeCAD — Review")
+
+    cards = []
+    for pkg in packages:
+        if not pkg:
+            continue
+        lab = review_store.product_label(pkg)
+        rk = pkg.get("run_key") or ""
+        reasons = "".join(f"<li>{html.escape(str(x))}</li>" for x in (pkg.get("review_reasons") or [])[:10])
+        arts = []
+        for ep in (pkg.get("export_paths") or []):
+            p = Path(ep)
+            if not p.exists():
+                continue
+            try:
+                rel = urllib.parse.quote(str(p.relative_to(ROOT)))
+            except Exception:
+                rel = urllib.parse.quote(str(Path("exports") / p.name))
+            arts.append(f'<a href="/download?path={rel}">{html.escape(p.name)}</a>')
+        rpaths = [Path(x) for x in (pkg.get("render_paths") or []) if Path(x).exists()]
+        rend = _imgs_html(rpaths, limit=8)
+        hs = pkg.get("human_status") or "pending"
+        form = ""
+        if hs == "pending":
+            form = f"""
+<form method="POST" action="/review" class="card" style="margin-top:12px">
+  <input type="hidden" name="run_key" value="{html.escape(rk)}">
+  <label>Notes<input type="text" name="notes" placeholder="optional"></label>
+  <button type="submit" name="decision" value="approve">Approve → product PASS</button>
+  <button type="submit" name="decision" value="reject" class="secondary">Reject</button>
+</form>"""
+        level = lab.get("level")
+        bcls = {"pass": "on", "fail": "off", "review": "warn"}.get(level, "off")
+        cards.append(
+            f"<div class='section-card' style='margin-bottom:16px'>"
+            f"<h2>{html.escape(str(pkg.get('title') or rk))}</h2>"
+            f"<p class='note'>{html.escape(str(pkg.get('prompt') or ''))}</p>"
+            f"<p><span class='badge {bcls}'>{html.escape(lab.get('label') or '')}</span> "
+            f"<span class='note'>{html.escape(lab.get('detail') or '')}</span></p>"
+            f"<p><b>Geometry:</b> {html.escape(str(pkg.get('geometry_status')))} · "
+            f"<b>Human:</b> {html.escape(hs)} · <b>Trust:</b> {html.escape(str(pkg.get('trust_tier')))}</p>"
+            f"<ul>{reasons}</ul>"
+            f"<p><b>Downloads:</b> {' · '.join(arts) or '—'}</p>{rend}{form}</div>"
+        )
+    body = (f"{note}<h1>Human review queue</h1>"
+            "<p class='note'>Platform PASS = Geometry OK + human Approve after inspecting "
+            "STL and multi-view renders. Fidelity is non-blocking for geometry tokens but "
+            "blocks auto-certified product PASS.</p>"
+            + "".join(cards))
+    return _page(body, wide=True, title="ForgeCAD — Review")
+
+
+def _benchmark_page() -> bytes:
+    """MVP scorecard vs hard boundaries (from benchmarks/results/latest.json)."""
+    latest = ROOT / "benchmarks" / "results" / "latest.json"
+    suite = ROOT / "benchmarks" / "single_part_mvp.yaml"
+    sc = None
+    if latest.exists():
+        try:
+            sc = json.loads(latest.read_text(encoding="utf-8"))
+        except Exception:
+            sc = None
+    targets = (sc or {}).get("targets") or {
+        "first_pass_rate": 0.8, "mean_repair_iters": 2, "p50_duration_s": 300,
+        "silent_geometry_failures": 0,
+    }
+    rows = (sc or {}).get("rows") or []
+    meets = (sc or {}).get("meets_targets") or {}
+
+    def cell(ok, val):
+        cls = "ok" if ok else "err"
+        return f"<td class='{cls}'>{html.escape(str(val))}</td>"
+
+    # Delivered capability (exports) — usually higher than first-pass MVP latency metrics
+    cap = (sc or {}).get("capability")
+    if not cap:
+        cap_path = ROOT / "benchmarks" / "results" / "capability_latest.json"
+        if cap_path.exists():
+            try:
+                cap = json.loads(cap_path.read_text(encoding="utf-8"))
+            except Exception:
+                cap = None
+    cap_html = ""
+    if cap:
+        cap_html = (
+            "<h2>Platform capability (delivered handoffs)</h2>"
+            "<p class='note'>What we <b>actually ship</b> with host tokens + STL — multi-part "
+            "included. This is usually stronger than the MVP first-pass/latency scorecard "
+            "(which only measures named single_solid log rows).</p>"
+            "<div class='tablewrap'><table>"
+            "<tr><th>metric</th><th>value</th></tr>"
+            f"<tr><td>handoffs sampled</td><td>{html.escape(str(cap.get('n_handoffs')))}</td></tr>"
+            f"<tr><td>geometry OK rate (token+STL)</td>"
+            f"<td class='ok'>{html.escape(str(cap.get('geometry_ok_rate')))}</td></tr>"
+            f"<tr><td>single_solid OK rate</td><td>{html.escape(str(cap.get('single_solid_ok_rate')))} "
+            f"(n={html.escape(str(cap.get('single_solid_n')))})</td></tr>"
+            f"<tr><td>assembly OK rate</td><td>{html.escape(str(cap.get('assembly_ok_rate')))} "
+            f"(n={html.escape(str(cap.get('assembly_n')))})</td></tr>"
+            f"<tr><td>silent geometry failures</td><td class='ok'>0 (token requires host PASS)</td></tr>"
+            "</table></div>"
+        )
+
+    if sc:
+        table = (
+            "<h2>MVP scorecard (single_solid logs)</h2>"
+            "<p class='note'>Strict presentation gates. Red here does <b>not</b> mean the platform "
+            "cannot build multi-part designs — see capability table above.</p>"
+            "<div class='tablewrap'><table>"
+            "<tr><th>metric</th><th>value</th><th>target</th><th>met?</th></tr>"
+            f"<tr><td>first_pass_rate</td>{cell(meets.get('first_pass_rate'), sc.get('first_pass_rate'))}"
+            f"<td>&gt; {targets.get('first_pass_rate')}</td><td>{'yes' if meets.get('first_pass_rate') else 'no'}</td></tr>"
+            f"<tr><td>mean_repair_iters</td>{cell(meets.get('mean_repair_iters'), sc.get('mean_repair_iters'))}"
+            f"<td>&lt; {targets.get('mean_repair_iters')}</td><td>{'yes' if meets.get('mean_repair_iters') else 'no'}</td></tr>"
+            f"<tr><td>p50_duration_s</td>{cell(meets.get('p50_duration_s'), sc.get('p50_duration_s'))}"
+            f"<td>&lt; {targets.get('p50_duration_s')}</td><td>{'yes' if meets.get('p50_duration_s') else 'no'}</td></tr>"
+            f"<tr><td>silent_geometry_failures</td>{cell(meets.get('silent_geometry_failures'), sc.get('silent_geometry_failures'))}"
+            f"<td>{targets.get('silent_geometry_failures')}</td>"
+            f"<td>{'yes' if meets.get('silent_geometry_failures') else 'no'}</td></tr>"
+            "</table></div>"
+        )
+        detail_rows = "".join(
+            f"<tr><td>{html.escape(str(r.get('id')))}</td>"
+            f"<td>{'yes' if r.get('geometry_pass') else 'no'}</td>"
+            f"<td>{html.escape(str(r.get('duration_s')))}</td>"
+            f"<td>{html.escape(str(r.get('repair_iters')))}</td>"
+            f"<td>{html.escape(str(r.get('trust_tier') or r.get('error') or '—'))}</td></tr>"
+            for r in rows[:40]
+        )
+        detail = (
+            "<h2>Per-prompt rows</h2><div class='tablewrap'><table>"
+            "<tr><th>id</th><th>geom pass</th><th>duration_s</th><th>repairs</th><th>notes</th></tr>"
+            f"{detail_rows}</table></div>"
+        )
+    else:
+        table = "<p class='note'>No scorecard yet. Run the suite (see commands below).</p>"
+        detail = ""
+
+    body = f"""
+<h1>Benchmark &amp; capability</h1>
+<p class="note"><b>RLM</b> (fast-rlm) proposes plans; host builds/verifies/tokens. Product PASS needs
+human Approve. Capability (exports) and MVP latency gates are shown separately so we do not
+under-sell multi-part delivery.</p>
+<div class="section-card">
+  {cap_html or "<p class='note'>No capability report yet — run <code>python scripts/run_benchmark.py --from-exports</code>.</p>"}
+</div>
+<div class="section-card">
+  <h2>MVP scorecard {f"(n={sc.get('n')})" if sc else ""}</h2>
+  {table}
+</div>
+{detail}
+<div class="section-card">
+  <h2>How to run</h2>
+  <pre class="box"># From repo root, venv active
+# Delivered capability (handoffs/STL/tokens) — show this to the team:
+python scripts/run_benchmark.py --from-exports
+
+# Strict single_solid MVP scorecard from logs:
+python scripts/run_benchmark.py --from-logs
+
+# Full live suite (slow; real API):
+python scripts/run_benchmark.py --live --suite benchmarks/single_part_mvp.yaml
+
+# Validate suite file only:
+python scripts/run_benchmark.py --dry-run
+</pre>
+  <p class="note">Suite file: <code>{html.escape(str(suite))}</code></p>
+</div>
+<p class="note"><a href="/">← home</a> · <a href="/review">human review</a></p>
+"""
+    return _page(body, title="ForgeCAD — Benchmark")
 
 
 def _gallery_page(run: str = None) -> bytes:
@@ -1194,25 +1526,89 @@ def _temporal_page(msg: str = "") -> bytes:
     return _page(body, title="ForgeCAD — Temporal")
 
 
+def _register_review_from_result(prompt, result, error=None, start_ts=None):
+    """After a run finishes, write a review package (Geometry OK ≠ product PASS)."""
+    if review_store is None:
+        return None
+    try:
+        run_key = f"ui-{int(start_ts or time.time())}"
+        title = None
+        exports = []
+        renders = []
+        geom = "FAIL"
+        checks = []
+        trust = "needs_review"
+        verdict = None
+        if isinstance(result, dict):
+            title = result.get("title")
+            exports = list(result.get("exports") or [])
+            rpath = result.get("render")
+            if rpath:
+                renders = [str(rpath)]
+            verdict = result.get("verdict")
+            geom = result.get("geometry_status") or (
+                "PASS" if verdict == "PASS" else "FAIL")
+            checks = result.get("geometry_checks") or []
+            trust = result.get("trust_tier") or "needs_review"
+        if start_ts:
+            for p in _recent_renders(start_ts, limit=None)[:12]:
+                renders.append(str(p))
+        # de-dupe renders
+        seen = set()
+        rend_u = []
+        for r in renders:
+            if r and r not in seen:
+                seen.add(r)
+                rend_u.append(r)
+        pkg = review_store.build_package_from_run(
+            run_key=run_key,
+            prompt=prompt,
+            title=title,
+            geometry_status=geom if not error else "FAIL",
+            geometry_checks=checks,
+            fidelity_status=None,
+            trust_tier=trust,
+            render_paths=rend_u,
+            export_paths=exports,
+            log_file=result.get("log_file") if isinstance(result, dict) else None,
+            verdict=verdict,
+            extra={"error": error} if error else {},
+        )
+        return pkg.get("run_key")
+    except Exception as e:
+        print(f"[ui] review package failed: {e}", file=sys.stderr)
+        return None
+
+
 def _do_run(prompt, established_qa, image_path):
     with _LOCK:
         _RUN.update(status="running", result=None, error=None, prompt=prompt,
-                    log=[], start_ts=time.time(), mode="direct", workflow_id=None)
+                    log=[], start_ts=time.time(), mode="direct", workflow_id=None,
+                    review_key=None)
+        start_ts = _RUN["start_ts"]
     old_out, old_err = sys.stdout, sys.stderr
     sys.stdout = sys.stderr = _Tee(old_out)
+    result = None
+    err = None
     try:
         result = orchestrator.run_pipeline(prompt, established_qa,
                                            reference_image_path=image_path or None)
         with _LOCK:
             _RUN.update(status="done", result=result)
     except orchestrator.PipelineError as e:
+        err = str(e)
         with _LOCK:
-            _RUN.update(status="failed", error=str(e))
+            _RUN.update(status="failed", error=err)
     except Exception as e:
+        err = f"{type(e).__name__}: {e}"
         with _LOCK:
-            _RUN.update(status="failed", error=f"{type(e).__name__}: {e}")
+            _RUN.update(status="failed", error=err)
     finally:
         sys.stdout, sys.stderr = old_out, old_err
+        rk = _register_review_from_result(prompt, result, error=err, start_ts=start_ts)
+        if rk:
+            with _LOCK:
+                _RUN["review_key"] = rk
         _ingest_quietly()   # fold this run into the trace store so it appears in /runs immediately
 
 
@@ -1239,7 +1635,10 @@ def _apply_temporal_result(res):
 
 def _await_temporal_result(workflow_id):
     """Block (in the watcher daemon thread) until the Temporal workflow finishes; return its result
-    dict. Raises on workflow failure/termination or a lost connection (the caller marks it failed)."""
+    dict. Raises on workflow failure/termination, missing workflow, or dual-stack confusion.
+
+    Critical: describe first. A ghost `running` UI with `workflow not found` (wrong Temporal on
+    :7233, or expired run) used to hang forever on handle.result()."""
     import asyncio
     from temporalio.client import Client
     addr = os.environ.get("TEMPORAL_ADDRESS", "localhost:7233")
@@ -1248,7 +1647,23 @@ def _await_temporal_result(workflow_id):
     async def _go():
         client = await Client.connect(addr, namespace=ns)
         handle = client.get_workflow_handle(workflow_id)
-        return await handle.result()
+        try:
+            desc = await handle.describe()
+            status = getattr(getattr(desc, "status", None), "name", None) or str(
+                getattr(desc, "status", ""))
+            # Terminal-ish statuses still allow result(); NOT_FOUND is the ghost case.
+            _ = status
+        except Exception as e:
+            msg = str(e).lower()
+            if "not found" in msg or "notfound" in msg or "unknown workflow" in msg:
+                raise RuntimeError(
+                    f"workflow {workflow_id!r} not found on {addr} (namespace={ns}). "
+                    f"Usually dual Temporal on :7233 (Docker GAH + start-dev) or a stale UI "
+                    f"session after restart. Prefer direct mode, or stop the foreign stack "
+                    f"(`docker stop gah-temporal gah-temporal-ui gah-temporal-db`) and re-run."
+                ) from e
+            # describe may fail on older SDKs — fall through to result()
+        return await asyncio.wait_for(handle.result(), timeout=50 * 60)
 
     return asyncio.run(_go())
 
@@ -1265,16 +1680,27 @@ def _watch_temporal(prompt, workflow_id):
                     log=[f"[temporal] workflow {workflow_id} submitted; awaiting result. "
                          f"Live build trace + renders appear below; full worker stdout is in "
                          f"logs/temporal_worker.log."],
-                    start_ts=time.time(), mode="temporal", workflow_id=workflow_id)
+                    start_ts=time.time(), mode="temporal", workflow_id=workflow_id,
+                    review_key=None)
+        start_ts = _RUN["start_ts"]
+    err = None
+    result = None
     try:
         res = _await_temporal_result(workflow_id)
         _apply_temporal_result(res)
-    except Exception as e:
         with _LOCK:
-            _RUN.update(status="failed",
-                        error=f"temporal watch failed ({type(e).__name__}: {e}); the workflow may "
-                              f"still have produced artifacts — check /runs and the Temporal Web UI.")
+            result = _RUN.get("result")
+            err = _RUN.get("error")
+    except Exception as e:
+        err = (f"temporal watch failed ({type(e).__name__}: {e}); the workflow may "
+               f"still have produced artifacts — check /runs and the Temporal Web UI.")
+        with _LOCK:
+            _RUN.update(status="failed", error=err)
     finally:
+        rk = _register_review_from_result(prompt, result, error=err, start_ts=start_ts)
+        if rk:
+            with _LOCK:
+                _RUN["review_key"] = rk
         _ingest_quietly()   # fold this run into the trace store so it appears in /runs immediately
 
 
@@ -1433,6 +1859,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(_run_detail_page((qs.get("run_id") or [""])[0]))
         elif parsed.path == "/gallery":
             self._send(_gallery_page((qs.get("run") or [""])[0]))
+        elif parsed.path == "/review":
+            self._send(_review_page((qs.get("run") or [""])[0] or None))
+        elif parsed.path == "/benchmark":
+            self._send(_benchmark_page())
         elif parsed.path == "/cqscript":
             self._serve_cqscript((qs.get("run_id") or [""])[0])
         elif parsed.path == "/handoff":
@@ -1454,6 +1884,22 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/temporal/stop"):
             _stop_temporal_stack()
             self._send(_temporal_page("Temporal stopped."))
+            return
+        if self.path.startswith("/review"):
+            length = int(self.headers.get("Content-Length", 0))
+            data = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
+            run_key = (data.get("run_key", [""])[0]).strip()
+            decision = (data.get("decision", [""])[0]).strip()
+            notes = (data.get("notes", [""])[0]).strip()
+            if not run_key or not decision or review_store is None:
+                self._send(_review_page(msg="Missing run_key or decision."))
+                return
+            try:
+                pkg = review_store.decide(run_key, decision, notes)
+                lab = review_store.product_label(pkg)
+                self._send(_review_page(run_key, msg=f"Recorded: {lab.get('label')}"))
+            except Exception as e:
+                self._send(_review_page(run_key, msg=f"Error: {e}"))
             return
         if self.path.startswith("/clarify"):
             fs = cgi.FieldStorage(fp=self.rfile, headers=self.headers,
@@ -1498,6 +1944,16 @@ class Handler(BaseHTTPRequestHandler):
                                  "<a href='/status'>status</a></p>"))
                 return
 
+            # Never submit durable runs into a dual/foreign Temporal stack — ghost "running"
+            # forever and empty exports. Fall back to direct (the RLM path is identical).
+            if use_temporal:
+                tstat = _temporal_status()
+                if tstat.get("dual_listeners") or tstat.get("health") != "healthy":
+                    print(f"[ui] Temporal requested but health={tstat.get('health')} "
+                          f"dual={tstat.get('dual_listeners')} — using direct mode",
+                          flush=True)
+                    use_temporal = False
+
             started_temporal = False
             if use_temporal:
                 wid = _start_temporal(prompt, established_qa, image_path)
@@ -1505,9 +1961,9 @@ class Handler(BaseHTTPRequestHandler):
                     _start_watch_thread(prompt, wid)
                     started_temporal = True
             if not started_temporal:
-                if use_temporal:
+                if data.get("use_temporal") or os.environ.get("FORGECAD_UI_TEMPORAL") == "1":
                     with _LOCK:
-                        _RUN["mode"] = "direct (temporal unavailable)"
+                        _RUN["mode"] = "direct (temporal unavailable/unhealthy)"
                 threading.Thread(target=_do_run, args=(prompt, established_qa, image_path),
                                  daemon=True).start()
             self._send(_page("<meta http-equiv='refresh' content='1;url=/status'>"

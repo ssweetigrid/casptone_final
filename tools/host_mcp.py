@@ -91,10 +91,13 @@ def ask_user(question: str) -> str:
 @mcp.tool()
 def load_skill(topic: str) -> str:
     """Load a detailed skill on demand (keeps the base prompt small). Topics:
-    'freeform' (author a `custom` step from the CadQuery KB when no primitive fits),
+    'joints' (DEFAULT multi-part LAYOUT: nodes + flush/member/coaxial/point/insertion;
+              host compile_joints owns poses — prefer this over absolute Euler tubes),
     'patterns' (repeated features: linear/radial patterns + radial arrays of separate parts),
-    'assembly' (recursive decomposition of a large multi-part assembly via sub-agents + merge),
-    'verify' (the build-stage verification discipline). Returns the skill text."""
+    'freeform' (author a `custom` step from the CadQuery KB when no primitive fits — LOCAL shape only,
+               not world layout),
+    'assembly' (large assemblies: sub-agents return LOCAL part defs only; root owns joints/merge),
+    'verify' (build-stage verification discipline). Returns the skill text."""
     path = _SKILLS.get(topic)
     if path is None:
         return (f"[unknown skill '{topic}'] available topics: {sorted(_SKILLS)}")
@@ -167,10 +170,12 @@ def validate_joints(parts: dict = None, joints: list = None, nodes: dict = None)
 @mcp.tool()
 def compile_member(from_pt: list, to_pt: list, radius: float, name: str = "member",
                    part: str = None, operation: str = "new") -> "ToolResult":
-    """Deterministically build ONE tube/rod step between two points (host owns orientation).
+    """Deterministically build ONE straight tube/rod between two world points.
 
-    Prefer this over hand-computing cylinder rotation (the incomplete-atan2 failure class).
-    Returns {ok, step} where step is a GeometryPlan primitives_sequence entry (swept_circle).
+    Host owns orientation: emits a cylinder step with host-computed position+rotation
+    (do NOT invent atan2/Euler yourself). Prefer this for frame tubes, stays, truss members.
+    Returns {ok, step} where step is a GeometryPlan primitives_sequence entry ready to append
+    or include via compile_joints member joints. On failure {ok:false, error, step:null}.
     """
     import sys as _sys
     if str(ROOT) not in _sys.path:
@@ -187,22 +192,26 @@ def compile_member(from_pt: list, to_pt: list, radius: float, name: str = "membe
 def compile_joints(parts: dict = None, joints: list = None, nodes: dict = None,
                    assembly_kind: str = "assembly", title: str = "Joint-compiled design",
                    assumptions: list = None, overall_dimensions: dict = None) -> "ToolResult":
-    """Compile a joint graph into a full GeometryPlan (host-deterministic placement).
+    """PREFERRED multi-part LAYOUT path: compile a joint graph into a GeometryPlan.
 
-    This is the layout capability for multi-part designs (chairs, bikes, cars, flanges,
-    mugs-with-handles, gearboxes, …): you name joints in plain structure; the host expands
-    them to primitives_sequence with correct poses. Then call build_verify_render on the plan.
+    Use this whenever several rigid pieces must meet in space (furniture, vehicles, frames,
+    wheels/axles, peg-in-hole, mug+handle, gearboxes, …). You author topology + sizes; the host
+    expands to primitives_sequence with deterministic poses. Prefer this over guessing absolute
+    Euler for tubes or baking world coordinates only inside custom code_sketch.
 
     Args:
       parts: {name: {primitive_type, parameters, local_axis?, part?, rationale?}}
-      nodes: {name: [x,y,z]} construction points
-      joints: list of joint dicts (see validate_joints for types)
-      assembly_kind: default 'assembly' (preferred for multi-part; avoids fragile booleans)
+             Local geometry only — no world pose required.
+      nodes: {name: [x,y,z]} optional construction points for member/coaxial/point joints
+      joints: list of {name, type, ...} — types: flush | member | coaxial | point | insertion
+              (see validate_joints / load_skill('joints'))
+      assembly_kind: default 'assembly' (each rigid body its own part; avoids fragile booleans)
       title / assumptions / overall_dimensions: optional plan headers
 
-    Returns {ok, plan, joint_map, insertion_pairs, warnings, errors}.
-    On ok=True, plan is ready for geometry_kernel.build_verify_render; failures return
-    joint_reports keyed by joint name when the plan carried _joints metadata.
+    Returns always-shaped dict:
+      {ok, plan, joint_map, insertion_pairs, warnings, errors}
+    On ok=True: plan is ready for geometry_kernel.build_verify_render (may include _joints meta
+    for joint_reports on FAIL). On ok=False: plan is null; read errors and fix the graph.
     """
     import sys as _sys
     if str(ROOT) not in _sys.path:

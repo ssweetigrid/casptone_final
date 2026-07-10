@@ -46,90 +46,75 @@ Native (call directly, no await):
 
 ## Reading tool results — `mcp_call` returns a STRING you MUST parse (critical)
 `await mcp_call(...)` does NOT return a ready dict. The engine returns the tool result as a JSON
-**string** (only sometimes a dict). If you do `v = await mcp_call(...); v["verdict"]` you will hit
-`'str' object has no attribute ...` and never be able to read the verdict or token. ALWAYS parse,
-robustly (works whether a str or a dict comes back). Define these ONCE at the start and reuse them:
+**string** (only sometimes a dict). ALWAYS parse. Define these ONCE at the start and reuse them
+(do not re-print the entire skill every step):
 ```python
 import json
 async def call(server, tool, **kw):
     r = await mcp_call(server, tool, **kw)
-    return json.loads(r) if isinstance(r, str) else r      # robust: parse a string, pass a dict through
-async def build_verify(P):  return await call("geometry_kernel", "build_verify_render", plan=P)
-async def validate(P):      return await call("host_tools",      "validate_plan",       plan=P)
+    return json.loads(r) if isinstance(r, str) else r
+async def build_verify(P):
+    return await call("geometry_kernel", "build_verify_render", plan=P)
+async def validate(P):
+    return await call("host_tools", "validate_plan", plan=P)
+async def validate_joints(parts=None, joints=None, nodes=None):
+    return await call("host_tools", "validate_joints", parts=parts or {}, joints=joints or [], nodes=nodes or {})
+async def compile_joints(parts=None, joints=None, nodes=None, **kw):
+    return await call("host_tools", "compile_joints", parts=parts or {}, joints=joints or [],
+                      nodes=nodes or {}, **kw)
+async def compile_member(from_pt, to_pt, radius, name="member", **kw):
+    return await call("host_tools", "compile_member", from_pt=from_pt, to_pt=to_pt,
+                      radius=radius, name=name, **kw)
 ```
-Then `v = await build_verify(P)` gives a real dict: `v["verdict"]`, `v["report"]["checks"]`,
-`v["verification_token"]`, `v["next_action"]`, `v["trust_tier"]`. Never call `.get`/`[...]` on the
-raw `mcp_call` return without parsing first.
+Then `v = await build_verify(P)` → `v["verdict"]`, `v["verification_token"]`, `v["next_action"]`,
+`v.get("joint_reports")`. For layout: `c = await compile_joints(...); P = c["plan"]` if `c["ok"]`.
 
-MCP on `host_tools` (await; PARSE the result per the rule above):
-- `validate_plan(plan=...)` — the schema gate. You CANNOT validate in your REPL (the schema
-  needs host files). Returns {valid, errors:[{location,message}], valid_primitive_types}.
-- `load_skill(topic="freeform")` — how to author a `custom` step from the CadQuery KB.
-- `cadquery_browse / cadquery_search / cadquery_doc / cadquery_example` — the CadQuery KB.
+MCP on `host_tools` (await; PARSE):
+- `validate_plan(plan=...)` — schema gate. Returns {valid, errors, valid_primitive_types}.
+- `validate_joints` / `compile_joints` / `compile_member` — **multi-part LAYOUT** (host poses).
+  Prefer these over absolute Euler tubes. Full recipe: `load_skill("joints")`.
+- `load_skill(topic=...)` — topics: **joints**, patterns, freeform, assembly, verify.
+- `cadquery_browse / cadquery_search / cadquery_doc / cadquery_example` — CadQuery KB (local freeform shape, not world layout).
+- `merge_subplans` — stitch child plans (bookkeeping only; root still owns layout).
 
-MCP on `geometry_kernel` (await; PARSE the result per the rule above) — the REAL kernel; ground truth:
-- `build_verify_render(plan=...)`
-  Builds + verifies host-side (the kernel DERIVES the declared bbox + part count from the plan —
-  you do not pass them). Returns either a build failure (with the failing step id and its error)
-  or {verdict, report:{checks:[...], measurements:{...}}, measured_bbox, fidelity}. The host
-  renders + critiques on a sound candidate.
-  On a PASS it ALSO returns `verification_token` — the signed proof you need to FINAL (see the
-  token contract below). Every call returns `next_action`: deterministic, escalating guidance
-  (e.g. "same check failed twice — change strategy", or "PASS — embed token and FINAL"). Read it.
-- `run_advisory(solid_id=..., fn_name=...)` — propose an EXTRA MeshLib measurement. Advisory
-  only; it can flag a concern but never changes the verdict.
+MCP on `geometry_kernel` (await; PARSE) — ground truth:
+- `build_verify_render(plan=...)` — build + verify + render + advisory fidelity. Token on sound+coherent only. Read `next_action` every time. Layout failures include attach/joints guidance.
+- `run_advisory(solid_id=..., fn_name=...)` — advisory MeshLib only.
 
-## The loop
-1. **Decompose.** Parse the request into functional / environmental / structural /
-   manufacturing requirements and an overall bounding box. For each feature, build like a REAL
-   manufactured part — choose the operation that matches the FORM:
-   - a certified **builder primitive** for the base shape (box, cylinder, the structural
-     sections, fasteners, `lofted_box` for a contoured/tapered slab, `revolved_profile` for a
-     turned form, `swept_circle`/`swept_profile` for a tube/rail, `lofted_sections` for a blended
-     body, `twisted_loft` for a twisted radial feature — a blade/vane/auger/flute/twisted column);
-   - then **MODIFIER verbs** to refine it: `fillet` (round edges), `chamfer` (bevel),
-     `shell` (hollow to a wall). A modifier acts on the running solid built so far, so place it
-     AFTER the steps it should refine. Do NOT leave everything as sharp blocky boxes — round and
-     contour like a real product.
-   - a **custom** step (`load_skill("freeform")`) for a free-form/organic surface no primitive or
-     verb captures (a sculpted shell, a complex curved profile). HYBRID RULE: use **primitives**
-     where EXACT dimensions or interfaces matter (bolt holes, mating faces, structural sections) —
-     their recipe guarantees the numbers; use **custom** (KB-guided loft/revolve/sweep/spline) for
-     **free-form aesthetic surfaces** where soundness + look are what matter.
-   Repeated features (legs, holes, fins) = one step per copy (or a `pattern`). A ONE-PIECE part with
-   repeated features fused into it (an impeller/fan/turbine/gear: a hub + N blades/teeth) is a
-   `single_solid` — build the core (e.g. `revolved_profile` hub), cut holes (`cylinder` + operation
-   `cut`), then ONE feature step (e.g. `twisted_loft` blade) carrying a RADIAL `pattern`
-   (`{kind:radial, count:N, axis:z}`) with operation `join`: the kernel rotates + FUSES all N copies
-   into ONE connected body. (Use `assembly` only for parts that stay SEPARATE and merely touch.)
-   If a REFERENCE FORM BRIEF is in your task, BUILD TO MATCH it — its parts, proportions, and
-   especially ORIENTATION — and reach for the contour builders + fillet so the result is refined,
-   not a blocky placeholder. You will be design-reviewed against the reference image.
-2. **Draft** plan `P` as a Python dict.
-3. **Validate:** `r = await mcp_call("host_tools","validate_plan", plan=P)`. If `not r["valid"]`,
-   fix EXACTLY `r["errors"]` using `r["valid_primitive_types"]` and re-validate. Never invent a
-   primitive name; never add keys a primitive does not define.
-4. **Build + verify:** `v = await mcp_call("geometry_kernel","build_verify_render", plan=P)`.
-   The kernel derives the declared bbox + expected part count from `P` (set `assembly_kind` and
-   each step's `part` correctly so it knows the structure); you do NOT pass or hand-compute them.
-5. **Reason on the result — this is the whole point of the loop:**
-   - **Build failure** (a step errored): the named step's geometry is wrong. If it is a custom
-     step, look the operation up in the CadQuery KB and fix the `code_sketch`; if a primitive,
-     fix its parameters. Go to 2.
-   - **verdict == FAIL:** read `v["report"]["checks"]` and find the GEOMETRIC cause:
-       * not watertight -> an open shell / unjoined boolean; close it.
-       * too many components / not coherent -> parts are not actually touching; fix the `attach`
-         mates (the report names which part is isolated and its nearest gap).
-       * self-intersections -> overlapping geometry; adjust placement or gap.
-       * fidelity rejected -> the object does not look like the request (a feature is missing or
-         simplified away, or the size violates a stated limit); add the real feature / fix the
-         size and re-verify.
-     You do NOT need to fix `overall_dimensions` — the kernel measures it (`measured_bbox`).
-     Fix the real cause and go to 2.
-   - **verdict == PASS:** confirm the plan faithfully realizes the request (right features,
-     right sizes). If a feature is missing, add it and go to 2. If it is faithful, copy the
-     returned `verification_token` into `P["verification_token"]` (change nothing else) and
-     `FINAL(P)`.
+## The loop (layout-first for multi-body; form-first for single solids)
+
+**Choose a path early (do not thrash between them):**
+
+### Path M — multi-rigid-body (furniture, vehicles, frames, wheel+axle, mug+handle, …)
+1. Name construction **nodes** (key points) and **parts** (local geometry only).
+2. Prefer **host layout**: `compile_joints` / `compile_member` / face `attach` between distinct `part`
+   names (`load_skill("joints")`). Do **not** invent member Euler; do **not** put all features under
+   one `part=` label.
+3. `c = await compile_joints(...)` → if `c["ok"]`, `P = c["plan"]`; else fix `c["errors"]`.
+4. `validate` → `build_verify`. On FAIL: `joint_reports` / checks → edit **joints/nodes**, recompile.
+5. PASS → embed token → FINAL.
+
+### Path S — one solid with repeated features (impeller, gear, fan, turbine)
+1. `single_solid`: hub/core primitive → cuts → **one** blade/tooth feature + radial `pattern` join
+   (`load_skill("patterns")`). Prefer `twisted_loft` / loft / revolve over box slabs when form is radial.
+2. validate → build_verify → token → FINAL.
+
+### Shared craft (both paths)
+- Primitives for exact interfaces; `load_skill("freeform")` custom only for local freeform shape
+  (not a substitute for world layout — do not reimplement tube placement only in code_sketch when
+  `compile_member` exists).
+- Modifiers (fillet/chamfer/shell) after the body they refine.
+- Reference form brief: match structure, proportions, orientation; avoid blocky placeholders.
+
+**Standard steps when not using compile_joints:** draft `P` → `validate` → `build_verify` → fix
+checks / `next_action` → on PASS embed `verification_token` and `FINAL(P)`.
+
+On **verdict FAIL**:
+- islands / component_count / assembly_structure → multi-body under one part, or need mates/joints
+- assembly_coherent → attach/compile_joints between named parts
+- watertight / boolean → close shells; prefer assembly-by-contact over fragile joins
+- size_envelope → shrink controlling dims
+Do not re-submit an identical plan.
 
 ## When to stop — your termination contract (there is NO fixed retry count)
 Decide for yourself, in this priority order:

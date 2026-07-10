@@ -44,13 +44,14 @@ class ForgeCADRunWorkflow:
             )
         qa = qa or []
 
-        # The long, heavy stage. One retry beyond the first attempt (the run itself is internally
-        # robust + always banks a best-effort candidate); a worker crash mid-run is recoverable.
+        # The long, heavy stage. maximum_attempts=1: the RLM already iterates in-loop with
+        # checkpoint banking; a second full pipeline retry after 45 min of thrash doubles cost
+        # without raising capability. Worker process crashes still leave best-effort artifacts.
         build = await workflow.execute_activity(
             activities.run_pipeline_activity,
             args=[prompt, qa, reference_image_path],
             start_to_close_timeout=timedelta(minutes=45),
-            retry_policy=RetryPolicy(maximum_attempts=2),
+            retry_policy=RetryPolicy(maximum_attempts=1),
         )
 
         # Always fold the run into the trace store (durable, auditable evidence), even on failure.

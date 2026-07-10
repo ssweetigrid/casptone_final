@@ -196,31 +196,29 @@ def generate_task_instructions(user_prompt, established_block="", reference_bloc
     static prefix stays byte-identical across runs (prompt-cache friendly — see generate_task_..._static)."""
     static = [
         "START HERE — build early, then iterate. Your ROLE INSTRUCTIONS (above) hold the FULL",
-        "contract: the loop, placement/attach, single_solid-vs-assembly, termination, and the hard",
-        "rules. Do not re-derive them here; this is just the task + the fast path.",
-        "  1. Parse helpers (define ONCE; mcp_call returns a STRING or dict — parse it):",
+        "contract. Do not re-print them; define helpers ONCE and reuse.",
+        "  1. Helpers (mcp_call returns a STRING or dict — always parse):",
         "       import json",
-        "       async def call(s,t,**k): r = await mcp_call(s,t,**k); return json.loads(r) if isinstance(r, str) else r",
+        "       async def call(s,t,**k):",
+        "           r = await mcp_call(s,t,**k); return json.loads(r) if isinstance(r, str) else r",
         "       async def build_verify(P): return await call('geometry_kernel','build_verify_render', plan=P)",
-        "       async def validate(P):     return await call('host_tools','validate_plan', plan=P)",
-        "  2. Draft plan P from the CERTIFIED PRIMITIVES (listed in your role instructions). validate(P)",
-        "     first (fix r['errors'] with r['valid_primitive_types']), then call await build_verify(P)",
-        "     EARLY (first few steps). Iterate on v['report']['checks'] + v['next_action'] — that is the loop.",
-        "  3. On verdict PASS: set P['verification_token']=v['verification_token'] (change NOTHING else) and",
-        "     FINAL(P). On FAIL / build-error: fix the named GEOMETRIC cause and repeat. The kernel MEASURES",
-        "     the bbox (v['measured_bbox']) — set each PART's dims; never hand-compute the overall size.",
-        "  4. Lazy lookups — fetch ONLY what THIS step needs, never dump everything up front:",
-        "       multi-part object  -> await mcp_call('host_tools','load_skill', topic='assembly')",
-        "       repeated feature   -> await mcp_call('host_tools','load_skill', topic='patterns')",
-        "       no primitive fits  -> load_skill('freeform') + cadquery_lookup(query='<operation>')  (custom step)",
+        "       async def validate(P): return await call('host_tools','validate_plan', plan=P)",
+        "       async def compile_joints(parts=None, joints=None, nodes=None, **kw):",
+        "           return await call('host_tools','compile_joints', parts=parts or {}, joints=joints or [],",
+        "                             nodes=nodes or {}, **kw)",
+        "       async def compile_member(a,b,r,name='member',**kw):",
+        "           return await call('host_tools','compile_member', from_pt=a, to_pt=b, radius=r, name=name, **kw)",
+        "  2. PATH: multi-rigid-body (furniture/vehicle/frame/wheel+axle/handle) -> LAYOUT FIRST:",
+        "       load_skill('joints') if needed; compile_joints or multi-part attach; then build_verify.",
+        "       Do NOT invent tube Euler; do NOT dump all features under one part= name.",
+        "       single solid with N blades/teeth -> hub + ONE feature + radial pattern (load_skill patterns).",
+        "  3. validate then build_verify EARLY. Iterate on checks + next_action (+ joint_reports if present).",
+        "  4. On PASS: P['verification_token']=v['verification_token'] (change NOTHING else) and FINAL(P).",
+        "  5. Lazy skills only when needed: joints | patterns | freeform | assembly | verify.",
         "",
-        "THE TOKEN CONTRACT (host-enforced, no shortcut): the ONLY way to FINAL is to build_verify_render,",
-        "get verdict=='PASS', copy the returned 'verification_token' verbatim into P['verification_token'],",
-        "and FINAL that EXACT plan. A missing / fabricated / altered-plan token is rejected and the run is",
-        "DISCARDED — the secret is not in your REPL, so you must genuinely build+verify to finish.",
-        "EXACT TOOL CONTRACT: build_verify_render (ONE underscore); pass plan=P ONLY (no render_format);",
-        "read the token from v['verification_token']. trust_tier 'needs_review' is advisory (custom steps",
-        "expect it) and NEVER blocks the token — a sound+coherent model is always deliverable.",
+        "THE TOKEN CONTRACT: ONLY build_verify_render verdict PASS + verbatim verification_token on the",
+        "EXACT plan. Fabricated/altered tokens are discarded. Tool name: build_verify_render (ONE underscore).",
+        "trust_tier needs_review is advisory for delivery; certified requires form not rejected.",
         "",
         "--- THIS RUN (the only part that changes per request) ---",
     ]
@@ -787,7 +785,10 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
     except Exception as e:
         print(f"Plan-store save warning (non-fatal): {e}")
 
-    trust_tier = "needs_review" if plan_dict.get("contains_freeform", False) else "certified"
+    # Geometry can be certified-looking only when no freeform AND host form critic is not available
+    # here (in-loop fidelity already set needs_review). Default needs_review for product honesty —
+    # UI requires human Approve for platform PASS.
+    trust_tier = "needs_review" if plan_dict.get("contains_freeform", False) else "needs_review"
     # Success: the agent FINAL'd a verified plan, so the checkpoint is no longer needed.
     try:
         if os.path.exists(checkpoint_path):
@@ -797,6 +798,7 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
     print("\n" + "=" * 40 + "\nPIPELINE COMPLETED SUCCESSFULLY\n" + "=" * 40)
     print(f"Title: {plan_dict.get('title', 'Untitled')}")
     print(f"Steps: {len(build_result['steps'])}  Verdict: {verify_report['verdict']}  Trust: {trust_tier}")
+    print("Product PASS requires human review (STL + render + report) in the UI.")
     print(f"Usage: {result.get('usage')}")
     if log_file and os.path.exists(log_file):
         print("\n" + "=" * 40 + "\nEXECUTION TRACE\n" + "=" * 40)
@@ -805,14 +807,18 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None):
         except Exception as e:
             print(f"trace render failed: {e}")
 
+    geom_checks = list(verify_report.get("checks") or [])
     return {
         "ok": True,
         "title": plan_dict.get("title", "Untitled"),
         "verdict": verify_report["verdict"],
+        "geometry_status": "PASS" if verify_report.get("verdict") == "PASS" else "FAIL",
+        "geometry_checks": geom_checks,
         "trust_tier": trust_tier,
+        "human_status": "pending",
         "render": rendered,
         "exports": [
-            str(export_dir / f"{base}.stl"), 
+            str(export_dir / f"{base}.stl"),
             str(export_dir / f"{base}.step"),
             str(export_dir / f"{base}.handoff.json"),
             str(export_dir / f"{base}.cq.py")

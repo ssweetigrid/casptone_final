@@ -253,10 +253,22 @@ def ingest_log_file(conn, jsonl_path, sessions_dir="sessions", exports_dir="expo
                         and s.get("parameters", {}).get("code_sketch")]
             cadquery_code = "\n\n# ---- next custom step ----\n".join(snippets)
 
-    # final verdict / trust tier from the last build event that minted a token, else last verdict
+    # final verdict from last build event; trust_tier must NOT map "accepted session" → certified
+    # (that made blocky Mini Cooper look certified). Prefer plan freeform / token path / besteffort.
     final_verdict = build_events[-1]["verdict"] if build_events else None
-    trust_tier = "certified" if outcome == "accepted" else (
-        "needs_review" if outcome == "besteffort" else None)
+    contains_ff = bool(isinstance(best_plan, dict) and best_plan.get("contains_freeform"))
+    if outcome == "besteffort":
+        trust_tier = "needs_review"
+    elif final_verdict and final_verdict != "PASS":
+        trust_tier = "needs_review"
+    elif contains_ff:
+        trust_tier = "needs_review"
+    elif outcome == "accepted" and final_verdict == "PASS":
+        # Geometry-accepted only — form is not proven by session save. Default needs_review
+        # unless we later store an explicit fidelity pass (not available in all logs).
+        trust_tier = "needs_review"
+    else:
+        trust_tier = None
 
     started_at = (_dt.datetime.utcfromtimestamp(start_ep).isoformat() + "Z") if start_ep else None
     export_paths = []

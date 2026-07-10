@@ -1,19 +1,28 @@
-# ForgeCAD — an autonomous "text/image → manufacturable 3D model" agent
+# ForgeCAD — RLM + host kernel: text/image → verified CAD
 
 ForgeCAD turns a natural-language request (optionally + a reference image) into a **geometrically
-sound, verified, manufacturable CAD model** — STL + STEP + a multi-view render + the saved plan. It
-runs a recursive-LLM agent ([fast-rlm](https://github.com/google/fast-rlm), a Deno + Pyodide engine)
-that drafts a plan and **proves it by building and verifying it itself**, against a deterministic
-host-side CAD kernel (CadQuery / OCP + MeshLib) exposed over MCP.
+sound, verified CAD model** — STL + STEP + multi-view render + saved plan. The reasoner is **not a
+generic chatbot agent** — it is an **[RLM](https://github.com/google/fast-rlm) (Recursive Language
+Model)** loop: Deno + Pyodide REPL, MCP tools, budgets in `run.yaml`. The RLM drafts a `GeometryPlan`
+and **proves it in-loop** via host MCP; the host CAD kernel (CadQuery / OCP + MeshLib) is the only
+place geometry is built and graded.
 
 > **The one idea behind everything here:** you cannot make a stochastic LLM reliable by instructing
-> it harder. Put the exact geometry and the rules in trusted **host code and gates**, give the agent
-> fast, actionable feedback, and **guarantee the system always delivers the best sound result** —
-> regardless of how the agent behaves. The agent **proposes**; the host **builds, grades, and
-> guarantees**. The agent never runs CAD itself (CadQuery isn't importable in its sandbox).
+> it harder. Put exact geometry and rules in trusted **host code and gates**, give the RLM fast
+> actionable feedback, and **always deliver the best sound result**. The RLM **proposes**; the host
+> **builds, grades, and guarantees**. CadQuery is **not** importable in the RLM sandbox.
 
-This README is the team's map of the whole system. The blow-by-blow history of every failure mode we
-hit and how we fixed it (with real-run evidence) lives in **`fix.md`** — read it alongside this.
+**Product language (team handoff):**
+
+| Badge | Meaning |
+|-------|---------|
+| **Geometry OK** | Host verify PASS + HMAC `verification_token` |
+| **Needs human review** | Geometry OK, form/policy requires a human (default for product) |
+| **PASS (human approved)** | Human saw STL + multi-view + report and clicked Approve in `/review` |
+| **Geometry FAIL** | Explicit host check failed — never silent |
+
+This README is the team's map. Failure history with evidence: **`fix.md`**. Presentation talk track:
+**`docs/MVP_PRESENTATION.md`**. **Team handoff one-pager: `docs/HANDOFF.md`**.
 
 ---
 
@@ -36,18 +45,19 @@ hit and how we fixed it (with real-run evidence) lives in **`fix.md`** — read 
 - A **plan** is a `GeometryPlan` (Pydantic): a title, dimensions, requirements, and a
   `primitives_sequence` of build steps. Each step is a **certified primitive**, a **contour builder**,
   a **modifier verb** (`fillet`/`chamfer`/`shell`), or a **`custom`** CadQuery step.
-- Parts are placed **relationally** (`attach`: mate this part's face to another's so they touch by
-  construction) or **absolutely** (`position` — only for genuinely free-floating bodies).
+- Parts are placed **relationally** (`attach`, or **joint-centric layout** via
+  `host_tools.compile_joints` / `compile_member` — host owns pose math for frames/axles/flush stacks)
+  or **absolutely** (`position` — only when free-floating is intentional). Prefer joints/`attach`
+  over inventing Euler for multi-body designs (`load_skill("joints")`).
 - An object is either a **`single_solid`** (one fused, connected body) or an **`assembly`** (several
-  parts that stay separate but TOUCH to form one coherent object). Assembly-by-contact is the default
-  for anything multi-part (a chair, a gearbox, a lamp). A `single_solid` may also carry a fused
-  **radial/linear `pattern`** of a feature (an impeller hub + N blades, a gear + teeth) — the kernel
-  fuses all the copies into one connected body.
+  named `part`s that stay separate but TOUCH to form one coherent object). Dumping a bag of islands
+  under one `part=` tag **FAILs** verify. A `single_solid` may carry a fused **radial/linear
+  `pattern`** (impeller blades, gear teeth).
 - The host **builds** the plan deterministically, runs a **fixed verification battery** (sound +
   coherent + cleanly mated), **renders** it, and an advisory **vision critic** grades the form.
-- A plan only "counts" if it carries an **unforgeable token** that could only come from a genuine
-  host PASS. The orchestrator re-checks everything, exports, and — crucially — **always delivers the
-  best sound model it ever saw**, even if the agent crashes or never finishes.
+- A plan only "counts" if it carries an **unforgeable token** from a genuine host PASS. Product
+  **PASS** still requires **human Approve** in the UI. The orchestrator **always delivers the best
+  banked sound model**, even if the RLM crashes or never FINALs.
 
 ---
 
@@ -97,9 +107,9 @@ flowchart TD
    `geometry_kernel` (the deterministic CAD kernel: `build_verify_render`, checkpoint banking, the
    host-side fidelity critic). The kernel server's env also carries the checkpoint-file path, the
    vision model name, and the reference image (if any).
-4. **Run the agent (`fast_rlm.run`).** The agent drives its OWN stateful build→verify loop (§3) and
-   self-governs termination. There is no host retry count; budgets in `run.yaml` are the hard ceiling
-   (`max_calls_per_subagent: 50`, `max_global_calls: 150`, `max_money_spent: 1.00`, `max_depth: 1`).
+4. **Run the RLM (`fast_rlm.run`).** The RLM drives its OWN stateful build→verify loop (§3) and
+   self-governs termination. There is no host repair-retry count; budgets in `run.yaml` are the hard
+   ceiling (`max_calls_per_subagent`, `max_global_calls`, money/token caps, `max_depth`).
 5. **Token gate.** When the agent FINALs a plan, the orchestrator pops the `verification_token` and
    calls `attestation.verify_token`. No valid token (never built, or altered after verifying) →
    the FINAL is discarded.
@@ -204,7 +214,7 @@ flowchart LR
     PSTORE[plan_store\nsessions/]
   end
   subgraph MCP[MCP servers]
-    HT[host_tools\nKB search • validate_plan • native helpers]
+    HT[host_tools\nvalidate_plan • compile_joints • load_skill • KB]
     GK[geometry_kernel\nbuild_verify_render • checkpoint banking]
   end
   subgraph KERNEL[Deterministic CAD kernel]
@@ -242,10 +252,11 @@ The agent should use exactly as much machinery as the object needs — no more.
 
 | Tier | Mechanism | When it engages |
 |------|-----------|-----------------|
-| **1. Certified primitives** | `box`, `cylinder`, `sphere`, `lofted_box`, `swept_circle`, `filleted_box`, … built from fixed templates | Default. Covers most parts. No CadQuery code, no KB. |
-| **2. Contour builders** | `lofted_sections`, `swept_profile`, `revolved_profile`, `twisted_loft` (a profile lofted through `[z,radius,twist_deg,scale]` stations → blades/vanes/augers/twisted columns) (+ `fillet`/`chamfer`/`shell` modifier verbs) | When a part needs a contour/taper/sweep/twist but is still parameterizable. Still host-built. |
-| **3. `custom` step (+ KB + lint)** | Hand-written CadQuery `code_sketch`, grounded by the KB cheat-sheet + `cadquery_search`/`cadquery_doc`, gated by `cq_lint` | Only when **no** primitive/verb fits. The KB matters **only here** — it grounds freeform code. Custom ships `needs_review`. |
-| **4. Sub-agents** | The agent spawns children (`llm_query`/`batch_llm_query`) to explore strategies in parallel or decompose a big problem | The agent's **own decision**. `max_depth: 1` permits one level of children. A child doing geometry must be granted `mcp=['geometry_kernel','host_tools']` (children inherit none) so it can self-verify. |
+| **1. Certified primitives** | `box`, `cylinder`, `sphere`, `lofted_box`, `swept_circle`, `filleted_box`, … fixed templates | Default. Covers most parts. No CadQuery code, no KB. |
+| **1b. Host layout (joints)** | `compile_joints` / `compile_member` / `attach` — host pose math | Multi-rigid-body: frames, axles, flush stacks. Prefer over absolute Euler. |
+| **2. Contour builders** | `lofted_sections`, `swept_profile`, `revolved_profile`, `twisted_loft` + fillet/chamfer/shell | Contour/taper/sweep still parameterizable. Host-built. |
+| **3. `custom` step (+ KB + lint)** | CadQuery `code_sketch` + KB + `cq_lint` | Only when no primitive fits. Freeform local shape, not world layout. |
+| **4. RLM sub-agents** | Children via `llm_query` / `batch_llm_query` | RLM's decision. `max_depth: 1`. Children need MCP grants to self-verify. |
 
 **Why a given run may not touch Tiers 3–4 (and that's correct):** a 22-part chair built entirely from
 Tier-1/2 primitives never needs `custom`, so it never consults the KB or triggers the lint; and a
@@ -301,9 +312,14 @@ These are the host-side gates that make the system trustworthy regardless of how
   genuinely ill-posed sweep/loft/revolve (a cross-section fatter than its turn — which no corner
   treatment can fix) FAILs with a **specific** cause + fix ("reduce the radius / lengthen the path"),
   not a raw self-intersection count.
-- **Advisory fidelity + trust tiers.** The vision critic grades whether the model *looks right* (against
-  the request and any reference image) and sets `trust_tier` (`certified` vs `needs_review`). It never
-  blocks a sound model — a blocky-but-sound model ships as `needs_review`.
+- **Advisory fidelity + trust tiers.** The vision critic grades form and may set `certified` vs
+  `needs_review`. It never blocks the geometry token. **Product PASS** still requires human Approve
+  (`review_store` + `/review`) — Geometry OK ≠ released product.
+- **Bag-of-parts integrity.** Assembly with one `part=` wrapping many disconnected components is
+  reclassified / FAILs; each rigid body needs its own part or a real fuse path.
+- **Thrash guidance.** Repeated identical plans, repeated failing checks, and repeated fuse/build
+  failures escalate `next_action` toward joints/attach, thicker features, or FINAL of a simpler
+  banked candidate (not another identical join loop).
 - **Front-of-pipeline robustness (works for any user, with or without an image).** With **no reference
   image** the host reasons a text **form brief** from the prompt (the multimodal model in text mode) and
   judges the render against it, so a no-image run is guided as well as a with-image one (the with-image
@@ -342,12 +358,17 @@ These are the host-side gates that make the system trustworthy regardless of how
     *   [verify.py](file:///Users/makumar/Documents/forgecad_v5/cad_kernel/verify.py) — `verify_solid` (the battery), `verify_assembly_coherence`, `snap_assembly_to_contact`, the MeshLib bridge.
     *   [fidelity.py](file:///Users/makumar/Documents/forgecad_v5/cad_kernel/fidelity.py) — vision brief/critique (advisory) and text **form brief** reasoning.
     *   [render.py](file:///Users/makumar/Documents/forgecad_v5/cad_kernel/render.py) / [attestation.py](file:///Users/makumar/Documents/forgecad_v5/cad_kernel/attestation.py) / [geometry_server.py](file:///Users/makumar/Documents/forgecad_v5/cad_kernel/geometry_server.py) / [cq_lint.py](file:///Users/makumar/Documents/forgecad_v5/cad_kernel/cq_lint.py).
+*   [review_store.py](file:///Users/makumar/Documents/forgecad_v5/review_store.py) — human-in-the-loop product PASS (STL + render + report).
 *   📂 [schemas/](file:///Users/makumar/Documents/forgecad_v5/schemas/)
     *   [geometry_plan.py](file:///Users/makumar/Documents/forgecad_v5/schemas/geometry_plan.py) — the `GeometryPlan` Pydantic contract.
-    *   [primitives.json](file:///Users/makumar/Documents/forgecad_v5/schemas/primitives.json) — the single source of truth for primitive templates.
+    *   [joints.py](file:///Users/makumar/Documents/forgecad_v5/schemas/joints.py) — joint IR (flush, member, coaxial, point, insertion).
+    *   [primitives.json](file:///Users/makumar/Documents/forgecad_v5/schemas/primitives.json) — primitive templates.
 *   📂 [skills/](file:///Users/makumar/Documents/forgecad_v5/skills/)
-    *   [core.md](file:///Users/makumar/Documents/forgecad_v5/skills/core.md) — the agent's planning rules.
+    *   [core.md](file:///Users/makumar/Documents/forgecad_v5/skills/core.md) — RLM planning rules + joint helpers.
+    *   [joints.md](file:///Users/makumar/Documents/forgecad_v5/skills/joints.md) — joint-centric layout skill.
+*   📂 [cad_kernel/joint_compile.py](file:///Users/makumar/Documents/forgecad_v5/cad_kernel/joint_compile.py) — host layout compiler.
 *   📂 [tools/](file:///Users/makumar/Documents/forgecad_v5/tools/) — host MCP tools + native helpers.
+*   📂 [benchmarks/](file:///Users/makumar/Documents/forgecad_v5/benchmarks/) + [scripts/run_benchmark.py](file:///Users/makumar/Documents/forgecad_v5/scripts/run_benchmark.py) — MVP scorecard + capability from exports.
 *   📂 [cadquery_kb_pack/](file:///Users/makumar/Documents/forgecad_v5/cadquery_kb_pack/) & 📂 [meshlib_kb_pack/](file:///Users/makumar/Documents/forgecad_v5/meshlib_kb_pack/) — curated KBs + retrieval tools.
 *   📂 [docs/](file:///Users/makumar/Documents/forgecad_v5/docs/) — [temporal.md](file:///Users/makumar/Documents/forgecad_v5/docs/temporal.md) (the harness: Temporal + trace store + UI), historical dev notes, phase changelogs (`CHANGES_*.md`), and reference documents.
 *   📂 [scripts/](file:///Users/makumar/Documents/forgecad_v5/scripts/) — standalone dev utilities (`parse_log.py`, `split_stl.py`, `test_fix.py`).
@@ -368,15 +389,24 @@ Set the latest capable model in `run.yaml` (`primary_agent`/`sub_agent`); the sa
 host-side vision brief + design critic (`FORGECAD_VISION_MODEL` is derived from it).
 
 ```bash
-python orchestrator.py        # CLI: enter a request; answer clarifier questions; watch the loop
-python ui_server.py           # single-page UI (http://127.0.0.1:8765): prompt -> clarify -> run ->
-                              #   live build timeline, plans, CadQuery code, renders, downloads
+source .venv/bin/activate
+python orchestrator.py        # CLI: request → clarify → RLM loop → token gate → export
+python ui_server.py           # http://127.0.0.1:8765 — New run / Live / Review / Benchmark / Runs
 ```
 
-Outputs land in `exports/` (STL/STEP), `renders/` (PNG), and the accepted plan in `sessions/`
-(reuse next time with `FORGECAD_EDIT=<id|latest>`). Logs stream to `logs/*.jsonl`
-(`python trace_view.py logs/<file>.jsonl` renders the agent trace). Best-effort deliveries are named
-`besteffort_<title>.{stl,step,png}`.
+**Team demo defaults:** use **direct mode** (leave Temporal unchecked) unless the nav badge is
+**Temporal: healthy** with a **single** process on port 7233. If Docker `gah-temporal` and
+`temporal server start-dev` both listen on 7233, the UI forces direct mode (dual stack = ghost runs).
+
+Outputs: `exports/` (STL/STEP/handoff), `renders/`, `sessions/`, `reviews/` (human decisions).
+Logs: `logs/*.jsonl`. Best-effort: `besteffort_*.{stl,step,png}`.
+
+```bash
+# Capability the platform already delivers (tokens + STL) — usually stronger than MVP latency gates:
+python scripts/run_benchmark.py --from-exports
+# Strict single_solid MVP scorecard from trace logs:
+python scripts/run_benchmark.py --from-logs
+```
 
 ### The harness layer (durable runs + the trace flywheel + the UI)
 
@@ -413,7 +443,13 @@ above, `FORGECAD_CHECKPOINT_FILE` (set by the orchestrator per run), `FORGECAD_R
 
 ```bash
 export PRIMITIVES_JSON_DATA="$(cat schemas/primitives.json)"; export PYTHONPATH="$(pwd)"; export RLM_MODEL_API_KEY=dummy
-for t in tests/test_*.py; do .venv/bin/python "$t"; done
+# Full offline suite (each file is runnable as a script):
+for t in tests/test_*.py; do .venv/bin/python "$t" || break; done
+# Critical handoff checks (fast):
+.venv/bin/python tests/test_joint_compile.py
+.venv/bin/python tests/test_acceptance_integrity.py
+.venv/bin/python tests/test_layout_affordance.py
+.venv/bin/python tests/test_ui_temporal_status.py
 ```
 
 The suite is **offline and deterministic** (no Deno / no live vision needed) — it locks down the build,

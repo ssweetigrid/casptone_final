@@ -172,18 +172,29 @@
     }
 
     var stepsEl = document.getElementById("live-steps");
-    if (stepsEl) {
-      // Preserve open keys before replace
+    if (stepsEl && data.steps_html != null) {
+      // Preserve open keys + scroll position (avoid jump when expanding)
+      var scrollY = stepsEl.scrollTop;
       persistDetails(stepsEl);
-      stepsEl.innerHTML = data.steps_html || "";
-      wireDetails(stepsEl);
+      var prev = stepsEl.getAttribute("data-sig") || "";
+      var sig = String((data.step_count || 0) + ":" + (data.steps_html || "").length);
+      // Only rewrite when content signature changes
+      if (sig !== prev) {
+        stepsEl.setAttribute("data-sig", sig);
+        stepsEl.innerHTML = data.steps_html || "";
+        wireDetails(stepsEl);
+        stepsEl.scrollTop = scrollY;
+      }
     }
 
     var logEl = document.getElementById("live-log");
-    if (logEl) logEl.textContent = data.log_text || "";
+    if (logEl && data.log_text != null) logEl.textContent = data.log_text || "";
 
     var finalEl = document.getElementById("live-final");
-    if (finalEl) finalEl.innerHTML = data.final_html || "";
+    if (finalEl && data.final_html != null) finalEl.innerHTML = data.final_html || "";
+
+    var rev = document.getElementById("live-review-body");
+    if (rev && data.review_html) rev.innerHTML = data.review_html;
 
     var galleryLink = document.getElementById("live-gallery-link");
     if (galleryLink && data.gallery_url) {
