@@ -99,7 +99,37 @@ def cmd_status(_: argparse.Namespace) -> int:
             info["api_health"] = json.loads(r.read().decode())
     except Exception as e:
         info["api_health"] = {"error": str(e)}
+    # Registry capacity (source of "At concurrent capacity" — independent of Live done badges)
+    try:
+        sys.path.insert(0, str(ROOT))
+        from run_registry import RunRegistry, _persist_path
+        reg = RunRegistry(persist=True)
+        reg.prune_stale_active(force_clear_abandoned=True)
+        info["registry"] = {
+            "file": str(_persist_path()),
+            "max_concurrent": reg.max_concurrent(),
+            "active": reg.active_count(),
+            "blocking": reg.blocking_runs(),
+            "note": (
+                "Live can show done while ghosts still block capacity. "
+                "Clear with: ./scripts/forgecad runs clear"
+            ),
+        }
+    except Exception as e:
+        info["registry"] = {"error": str(e)}
     print(json.dumps(info, indent=2))
+    return 0
+
+
+def cmd_runs_clear(_: argparse.Namespace) -> int:
+    """Free all capacity slots (ghost running/queued tickets). Does not kill Temporal."""
+    sys.path.insert(0, str(ROOT))
+    from run_registry import clear_persisted_actives
+    cleared = clear_persisted_actives(reason="forgecad runs clear")
+    print(json.dumps({"ok": True, "cleared": cleared, "n": len(cleared)}, indent=2))
+    print("[forgecad] capacity slots released — restart UI if it was already running:")
+    print("           ./scripts/forgecad down && ./scripts/forgecad up")
+    print("           (or only restart ui_server so it reloads sessions/ui_runs.json)")
     return 0
 
 
@@ -176,7 +206,19 @@ def cmd_up(args: argparse.Namespace) -> int:
 
 
 def cmd_down(_: argparse.Namespace) -> int:
-    """Stop PID-file processes + any orphaned ForgeCAD UI/worker/start-dev on our ports."""
+    """Stop PID-file processes + any orphaned ForgeCAD UI/worker/start-dev on our ports.
+
+    Also clears ghost active registry slots so the next `up` is not stuck at capacity.
+    """
+    # Free capacity bookkeeping (Live "done" ≠ registry slots)
+    try:
+        sys.path.insert(0, str(ROOT))
+        from run_registry import clear_persisted_actives
+        cleared = clear_persisted_actives(reason="forgecad down")
+        print(f"[forgecad] cleared {len(cleared)} active registry slot(s)")
+    except Exception as e:
+        print(f"[forgecad] registry clear skipped: {e}")
+
     for name in ("ui", "worker", "temporal"):
         pf = PID_DIR / f"{name}.pid"
         if not pf.exists():
@@ -279,6 +321,12 @@ def main():
     p_run = sub.add_parser("run", help="Submit one durable run")
     p_run.add_argument("prompt")
     p_run.set_defaults(func=cmd_run)
+
+    p_runs = sub.add_parser("runs", help="Registry capacity helpers")
+    p_runs_sub = p_runs.add_subparsers(dest="runs_cmd", required=True)
+    p_clear = p_runs_sub.add_parser(
+        "clear", help="Clear ghost running/queued slots (fixes 'At concurrent capacity')")
+    p_clear.set_defaults(func=cmd_runs_clear)
 
     args = ap.parse_args()
     return args.func(args)

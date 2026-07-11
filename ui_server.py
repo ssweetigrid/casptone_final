@@ -674,20 +674,60 @@ def _kill_forgecad_workers() -> int:
     return killed
 
 
-def _respawn_temporal_worker() -> bool:
-    """Kill any old worker and start a fresh one with current code. Fail-open → False."""
+def _active_durable_runs() -> int:
+    """How many Temporal jobs are still running in this UI process (registry)."""
+    try:
+        if REGISTRY is not None:
+            return sum(
+                1 for r in REGISTRY.list_runs(active_only=True, limit=50)
+                if str(r.get("mode") or "").startswith("temporal")
+            )
+    except Exception:
+        pass
+    with _LOCK:
+        if (_RUN.get("status") in ("running", "queued")
+                and str(_RUN.get("mode") or "").startswith("temporal")):
+            return 1
+    return 0
+
+
+def _respawn_temporal_worker(force: bool = False) -> bool:
+    """Kill any old worker and start a fresh one with current code. Fail-open → False.
+
+    Refuses to kill when durable runs are active unless force=True — mid-flight
+    worker kill is the #1 cause of CancelledError / empty Temporal history failures.
+    """
+    if not force and _active_durable_runs() > 0:
+        print("[ui] refuse worker respawn: durable runs still active "
+              f"(count={_active_durable_runs()}). Use force=1 or wait.",
+              file=sys.stderr)
+        return _worker_alive()
     try:
         _kill_forgecad_workers()
         LOGS.mkdir(exist_ok=True)
         wlog = open(LOGS / "temporal_worker.log", "ab")
-        env = {
-            **os.environ,
-            "PYTHONPATH": str(ROOT),
-            "FORGECAD_WORKER_BUILD": "v2-create_run",
-        }
+        try:
+            from temporal_harness.ports import apply_env
+            env = apply_env({
+                **os.environ,
+                "PYTHONPATH": str(ROOT),
+                "FORGECAD_WORKER_BUILD": "v3-stages",
+                "FORGECAD_WORKER_THREADS": os.environ.get("FORGECAD_WORKER_THREADS", "2"),
+                "FORGECAD_GEOMETRY_PARALLELISM": os.environ.get(
+                    "FORGECAD_GEOMETRY_PARALLELISM", "1"),
+                "PYTHONUNBUFFERED": "1",
+            })
+        except Exception:
+            env = {
+                **os.environ,
+                "PYTHONPATH": str(ROOT),
+                "FORGECAD_WORKER_BUILD": "v3-stages",
+                "FORGECAD_WORKER_THREADS": os.environ.get("FORGECAD_WORKER_THREADS", "2"),
+                "PYTHONUNBUFFERED": "1",
+            }
         with _TLOCK:
             _TPROCS["worker"] = subprocess.Popen(
-                [sys.executable, "-m", "temporal_harness.worker"],
+                [sys.executable, "-u", "-m", "temporal_harness.worker"],
                 cwd=str(ROOT), env=env, stdout=wlog, stderr=wlog)
         time.sleep(2.2)
         with _TLOCK:
@@ -799,23 +839,48 @@ def _start_temporal_stack():
             if not _tcp_reachable(host, port):
                 return (False, "Temporal server did not come up — see logs/temporal_server.log.")
 
-        # Always kill+start worker with current activity set (no deadlock: no outer lock)
-        if not _respawn_temporal_worker():
+        # Prefer soft-ensure: never kill an already-running worker (aborts concurrent runs).
+        # Only force-respawn when no worker is alive.
+        if _worker_alive():
+            pass  # keep long-lived worker; activity list updates require idle Stop→Start
+        elif not _respawn_temporal_worker(force=False):
             return (False, "Worker failed to start — see logs/temporal_worker.log. "
                            "Or uncheck Temporal and use direct mode.")
         st2 = _temporal_status()
         if st2["health"] == "healthy":
             return (True, f"Temporal healthy (gRPC {addr}, Web UI {st2['web_ui_url']}, "
-                          f"worker restarted with current activities).")
+                          f"worker alive — stages: create→clarify→rlm_design→host_finalize→export→ingest).")
         if st2["grpc_reachable"] and st2["worker_alive"]:
-            return (True, "Temporal worker restarted (current code).")
+            return (True, "Temporal worker ready (current code).")
         return (True, "Temporal stack started.")
     except Exception as e:
         return (False, f"could not start Temporal: {type(e).__name__}: {e}")
 
 
-def _stop_temporal_stack():
-    """Terminate the worker then the server (fail-open). Called on /temporal/stop and at UI exit."""
+def _stop_temporal_stack(force: bool = False):
+    """Terminate the worker then the server (fail-open).
+
+    At UI exit we do NOT kill the worker by default if durable runs are active or
+    FORGECAD_KEEP_WORKER=1 — that cancels healthy RLM jobs (CancelledError).
+    Explicit /temporal/stop still stops everything when force=True.
+    """
+    keep = os.environ.get("FORGECAD_KEEP_WORKER", "1") not in ("0", "false", "False", "no")
+    if not force and keep and _active_durable_runs() > 0:
+        print("[ui] atexit/stop: leaving worker alive (active durable runs); "
+              "set FORGECAD_KEEP_WORKER=0 to always kill.", file=sys.stderr)
+        return
+    if not force and keep and _worker_alive() and not force:
+        # On UI exit with keep=1: leave external/managed worker running for resume
+        print("[ui] leaving Temporal worker running (FORGECAD_KEEP_WORKER=1). "
+              "Use Temporal page → Stop or ./scripts/forgecad down.", file=sys.stderr)
+        with _TLOCK:
+            # Detach handle so we don't terminate on process teardown
+            _TPROCS["worker"] = None
+            p = _TPROCS.get("server")
+            # Keep server too if we keep worker
+            if p is not None:
+                _TPROCS["server"] = None
+        return
     try:
         _kill_forgecad_workers()
     except Exception:
@@ -835,7 +900,11 @@ def _stop_temporal_stack():
             _TPROCS[key] = None
 
 
-atexit.register(_stop_temporal_stack)
+def _atexit_temporal():
+    _stop_temporal_stack(force=False)
+
+
+atexit.register(_atexit_temporal)
 
 
 def _tail(path, n=40):
@@ -913,6 +982,32 @@ def _nav() -> str:
             + '<span class="spacer"></span>' + auth_bit + badge + '</div>')
 
 
+def _stage_strip(active: str = "intent") -> str:
+    """Visual product story: intent → durable stages → human PASS."""
+    stages = [
+        ("intent", "Intent"),
+        ("clarify", "Clarify"),
+        ("rlm", "Plan · RLM"),
+        ("gate", "Host gate"),
+        ("export", "Export"),
+        ("review", "Human PASS"),
+    ]
+    order = [s[0] for s in stages]
+    ai = order.index(active) if active in order else 0
+    bits = []
+    for i, (key, label) in enumerate(stages):
+        cls = "stage"
+        if i < ai:
+            cls += " done"
+        elif i == ai:
+            cls += " active"
+        bits.append(f'<div class="{cls}" data-stage="{key}"><span class="stage-dot"></span>'
+                    f'<span class="stage-label">{html.escape(label)}</span></div>')
+        if i < len(stages) - 1:
+            bits.append('<div class="stage-connector" aria-hidden="true"></div>')
+    return f'<div class="stage-strip" role="list">{"".join(bits)}</div>'
+
+
 def _page(body: str, *, wide: bool = False, title: str = "ForgeCAD") -> bytes:
     shell = "shell wide" if wide else "shell"
     return (f"""<!doctype html>
@@ -922,13 +1017,19 @@ def _page(body: str, *, wide: bool = False, title: str = "ForgeCAD") -> bytes:
 <title>{html.escape(title)}</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,400;9..144,600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/forgecad.css">
 <script defer src="/static/forgecad.js"></script>
 </head>
-<body>
+<body class="app-body">
 {_nav()}
-<div class="{shell}">{body}</div>
+<main class="{shell}">{body}</main>
+<footer class="app-footer">
+  <span>ForgeCAD · RLM proposes · host grades · Geometry OK ≠ product PASS</span>
+  <span class="footer-links">
+    <a href="/board">Live</a> · <a href="/review">Review</a> · <a href="/docs">Docs</a>
+  </span>
+</footer>
 </body></html>""").encode("utf-8")
 
 
@@ -949,45 +1050,63 @@ def _home() -> bytes:
         ("05", "Multi-view evidence",
          "Every iteration can render; fidelity is advisory, soundness is hard. Browse the full "
          "gallery per run."),
-        ("06", "Durable Temporal runs",
-         "Optional workflow durability + full step traces in Runs — survive restarts and inspect "
-         "every tool call."),
+        ("06", "Durable Temporal stages",
+         "Coarse stages: create → clarify → rlm_design → host_finalize → export → ingest. "
+         "Tool detail lives on the Live board, not Temporal history."),
     ]
     cards = "".join(
-        f'<div class="cap"><div class="cap-icon">{n}</div><h3>{html.escape(t)}</h3>'
-        f'<p>{html.escape(d)}</p></div>'
+        f'<article class="cap"><div class="cap-icon">{n}</div><h3>{html.escape(t)}</h3>'
+        f'<p>{html.escape(d)}</p></article>'
         for n, t, d in caps
     )
     body = f"""
-<div class="hero">
-  <div>
-    <div class="hero-kicker">Text → verified CAD</div>
-    <h1>Design something</h1>
-    <p class="hero-lead"><b>3 steps:</b> (1) describe it here · (2) watch it on
-    <a href="/board">Live</a> · (3) <a href="/review">Review</a> &amp; Approve for product PASS.
-    Leave Temporal unchecked unless you know the worker is current.</p>
-    <div class="card" style="margin-top:18px">
-      <form method="POST" action="/clarify" enctype="multipart/form-data">
+{_stage_strip("intent")}
+<div class="hero design-hero">
+  <div class="hero-copy">
+    <div class="hero-kicker">Geometry Agent Harness</div>
+    <h1>Text → <em>verified</em> CAD</h1>
+    <p class="hero-lead">Describe a part or assembly. The RLM plans; the host builds, verifies,
+    and tokens. You approve product <b>PASS</b> only after Geometry OK.</p>
+    <div class="card intent-card">
+      <form method="POST" action="/clarify" enctype="multipart/form-data" class="intent-form">
         <label>Design prompt {_info("Describe the object in plain words. e.g. 'design a centrifugal compressor impeller' or 'a bicycle with 26-inch wheels'.")}</label>
-        <textarea name="prompt" placeholder="e.g. design a centrifugal compressor impeller"></textarea>
-        <label>Reference image (optional) {_info("Optional photo/sketch; design is reviewed against it.")}</label>
-        <input type="file" name="image" accept="image/*">
-        <button type="submit">Get clarifying questions →</button>
+        <textarea name="prompt" rows="5" placeholder="e.g. design a centrifugal compressor impeller"></textarea>
+        <div class="intent-row">
+          <div class="intent-field">
+            <label>Reference image <span class="muted">(optional)</span></label>
+            <input type="file" name="image" accept="image/*">
+          </div>
+          <button type="submit" class="btn-primary">Continue → clarify</button>
+        </div>
       </form>
-      <p class="note" style="margin-top:12px;margin-bottom:0">Binds 127.0.0.1 only · no auth ·
-      <a href="/board">live board</a> · <a href="/status">focused live</a> · <a href="/runs">history</a></p>
+      <p class="note intent-note">Local-only · concurrent cap <code>FORGECAD_MAX_CONCURRENT_RUNS</code>
+      · geometry slots <code>FORGECAD_GEOMETRY_PARALLELISM=1</code> by default</p>
     </div>
   </div>
-  <div class="hero-visual" aria-hidden="true">
-    <div class="hero-grid"></div>
-    <div class="hero-orb"></div>
-  </div>
+  <aside class="hero-panel" aria-label="Product badges">
+    <div class="badge-stack">
+      <div class="product-badge ok"><span class="pb-dot"></span> Geometry OK</div>
+      <div class="product-badge warn"><span class="pb-dot"></span> Needs human review</div>
+      <div class="product-badge pass"><span class="pb-dot"></span> PASS (human approved)</div>
+      <div class="product-badge fail"><span class="pb-dot"></span> Geometry FAIL</div>
+    </div>
+    <div class="hero-visual" aria-hidden="true">
+      <div class="hero-grid"></div>
+      <div class="hero-orb"></div>
+    </div>
+    <p class="note panel-note"><a href="/board">Open Live board</a> for concurrent jobs &amp; tool timeline.
+    Temporal shows <b>coarse stages only</b> — detail is on Board.</p>
+  </aside>
 </div>
-<h2 style="margin-top:28px">Platform capabilities</h2>
-<p class="note">What makes ForgeCAD different from “AI writes CAD once and hopes”.</p>
-<div class="caps">{cards}</div>
+<section class="section-block">
+  <div class="section-head">
+    <h2>Platform capabilities</h2>
+    <p class="note">Why this is not “AI writes CAD once and hopes.”</p>
+  </div>
+  <div class="caps">{cards}</div>
+</section>
 """
-    return _page(body, title="ForgeCAD — New run")
+    return _page(body, title="ForgeCAD — Design")
 
 
 def _clarify_page(prompt: str, image_path: str, questions: list) -> bytes:
@@ -1162,8 +1281,17 @@ def _resolve_focus_run_id(run_id: str = None) -> str:
 
 
 def _run_state_for_status(run_id: str = None) -> dict:
-    """Authoritative per-run state for Live. REGISTRY wins; _RUN only as last-resort single-run fallback."""
+    """Authoritative per-run state for Live. REGISTRY wins; _RUN only as last-resort single-run fallback.
+
+    Always runs reconcile (disk + Temporal) so UI never stays "running/STALLED" after
+    a successful host finalize that the watcher missed.
+    """
     rid = (run_id or "").strip() or None
+    if rid:
+        try:
+            _reconcile_run(rid)
+        except Exception:
+            pass
     if rid and REGISTRY is not None:
         r = REGISTRY.get(rid)
         if r:
@@ -1182,6 +1310,7 @@ def _run_state_for_status(run_id: str = None) -> dict:
                     (r.get("result") or {}).get("log_file")
                     if isinstance(r.get("result"), dict) else None
                 ) or r.get("log_file"),
+                "phase": r.get("phase"),
             }
     with _LOCK:
         st = dict(_RUN)
@@ -1199,12 +1328,312 @@ def _run_state_for_status(run_id: str = None) -> dict:
             "start_ts": 0.0,
             "review_key": None,
             "log_file": None,
+            "phase": None,
         }
     st.setdefault("run_id", rid)
     st.setdefault("log_file", None)
+    st.setdefault("phase", None)
     if isinstance(st.get("result"), dict) and not st.get("log_file"):
         st["log_file"] = st["result"].get("log_file")
     return st
+
+
+# ---------------------------------------------------------------------------
+# Run authority: disk + Temporal beat in-memory registry (anti-split-brain)
+# ---------------------------------------------------------------------------
+def _disk_run_snapshot(rid: str) -> dict:
+    """Cheap disk truth for one run_id. Fail-open → empty dict."""
+    out = {
+        "phase": None,
+        "has_final_export": False,
+        "has_besteffort": False,
+        "exports": [],
+        "newest_artifact_ts": 0.0,
+        "pipeline_state": None,
+        "review_key": None,
+        "title": None,
+        "log_file": None,
+    }
+    if not rid:
+        return out
+    try:
+        exp = EXPORTS / rid
+        if exp.is_dir():
+            files = list(exp.iterdir())
+            out["exports"] = [p.name for p in files if p.is_file()]
+            finals = [p for p in files if p.is_file() and p.name.startswith("output_")
+                      and p.suffix.lower() in (".stl", ".step")]
+            out["has_final_export"] = any(p.suffix.lower() == ".stl" for p in finals)
+            out["has_besteffort"] = any(
+                p.name.startswith("besteffort_") and p.suffix.lower() == ".stl"
+                for p in files if p.is_file()
+            )
+            for p in files:
+                try:
+                    out["newest_artifact_ts"] = max(out["newest_artifact_ts"], p.stat().st_mtime)
+                except Exception:
+                    pass
+            st_path = exp / ".pipeline_state.json"
+            if st_path.is_file():
+                try:
+                    st = json.loads(st_path.read_text(encoding="utf-8"))
+                    out["pipeline_state"] = st
+                    out["phase"] = st.get("phase")
+                    plan = st.get("plan_dict") or {}
+                    out["title"] = plan.get("title")
+                    out["log_file"] = st.get("log_file")
+                    try:
+                        out["newest_artifact_ts"] = max(
+                            out["newest_artifact_ts"], st_path.stat().st_mtime)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+        rend = RENDERS / rid
+        if rend.is_dir():
+            for p in rend.glob("*.png"):
+                try:
+                    out["newest_artifact_ts"] = max(out["newest_artifact_ts"], p.stat().st_mtime)
+                except Exception:
+                    pass
+        # Review package
+        bare = rid.replace("forgecad-ui-", "") if rid.startswith("forgecad-ui-") else rid
+        rk = f"ui-{bare}"
+        if review_store is not None:
+            try:
+                pkg = review_store.load(rk)
+                if pkg:
+                    out["review_key"] = rk
+                    if pkg.get("geometry_status") == "PASS":
+                        out["has_final_export"] = out["has_final_export"] or bool(pkg.get("export_paths"))
+                    if pkg.get("title"):
+                        out["title"] = out["title"] or pkg.get("title")
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return out
+
+
+def _temporal_workflow_status(workflow_id: str) -> dict:
+    """describe() Temporal workflow. Fail-open → {known: False}."""
+    if not workflow_id or not _temporal_available():
+        return {"known": False}
+    try:
+        import asyncio
+        from temporalio.client import Client
+        _, _, addr = _temporal_grpc_addr()
+        ns = os.environ.get("TEMPORAL_NAMESPACE", "default")
+
+        async def _go():
+            client = await Client.connect(addr, namespace=ns)
+            handle = client.get_workflow_handle(workflow_id)
+            desc = await handle.describe()
+            status = getattr(getattr(desc, "status", None), "name", None) or str(
+                getattr(desc, "status", ""))
+            progress = None
+            try:
+                progress = await handle.query("get_progress")
+            except Exception:
+                progress = None
+            return {"known": True, "status": status, "progress": progress}
+
+        return asyncio.run(_go())
+    except Exception as e:
+        msg = str(e).lower()
+        if "not found" in msg or "notfound" in msg:
+            return {"known": True, "status": "NOT_FOUND", "error": str(e)}
+        return {"known": False, "error": str(e)}
+
+
+def _reconcile_run(rid: str) -> dict:
+    """Update REGISTRY from disk + Temporal. Source of truth for Live status.
+
+    Rules (highest wins for terminal):
+      1. Disk phase finalized / final STL → done (Geometry OK path)
+      2. Temporal COMPLETED → done (or use result)
+      3. Temporal FAILED/TERMINATED/TIMED_OUT → failed (unless disk already PASS)
+      4. Temporal RUNNING → keep running (never invent dead from render silence)
+      5. Disk mid-phase only → running + phase label
+    """
+    info = {"reconciled": False, "status": None, "phase": None, "source": None}
+    if not rid or REGISTRY is None:
+        return info
+    disk = _disk_run_snapshot(rid)
+    rec = REGISTRY.get(rid)
+    if not rec:
+        # Rehydrate from disk/Temporal so refresh after UI restart still works
+        if disk.get("phase") or disk.get("has_final_export") or disk.get("exports"):
+            REGISTRY.ensure(
+                rid,
+                mode="temporal",
+                status="running",
+                prompt=disk.get("title") or rid,
+                review_key=disk.get("review_key"),
+                phase=disk.get("phase"),
+            )
+            rec = REGISTRY.get(rid)
+        else:
+            return info
+    if not rec:
+        return info
+
+    cur = rec.get("status") or "idle"
+    # Already terminal and disk agrees → nothing
+    if cur in ("done", "failed", "cancelled") and not (
+            cur == "running" or cur == "queued" or cur == "quiet"):
+        # Still upgrade failed → done if disk has PASS exports
+        if cur == "failed" and (disk.get("phase") == "finalized" or disk.get("has_final_export")):
+            pass  # fall through to promote
+        elif cur in ("done", "cancelled"):
+            info.update(reconciled=True, status=cur, phase=disk.get("phase"), source="registry")
+            return info
+
+    # --- Disk success is strongest for product UI ---
+    if disk.get("phase") == "finalized" or disk.get("has_final_export"):
+        res = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+        res = {
+            **(res or {}),
+            "ok": True,
+            "title": disk.get("title") or res.get("title") or rid,
+            "verdict": res.get("verdict") or "PASS",
+            "geometry_status": "PASS",
+            "trust_tier": res.get("trust_tier") or "needs_review",
+            "log_file": disk.get("log_file") or res.get("log_file"),
+            "exports": [
+                str(EXPORTS / rid / n) for n in (disk.get("exports") or [])
+                if n.startswith("output_")
+            ] or res.get("exports"),
+            "phase": "finalized",
+        }
+        REGISTRY.update(
+            rid,
+            status="done",
+            result=res,
+            error=None,
+            phase="finalized",
+            log_file=disk.get("log_file") or rec.get("log_file"),
+            review_key=disk.get("review_key") or rec.get("review_key"),
+        )
+        _focus_run_if_idle_or_same(rid, status="done", result=res, error=None,
+                                   review_key=disk.get("review_key") or rec.get("review_key"))
+        info.update(reconciled=True, status="done", phase="finalized", source="disk")
+        return info
+
+    # --- Temporal describe ---
+    wid = rec.get("workflow_id") or rid
+    mode = str(rec.get("mode") or "")
+    tw = {"known": False}
+    if mode.startswith("temporal") or (wid and str(wid).startswith("forgecad-ui-")):
+        tw = _temporal_workflow_status(wid)
+
+    if tw.get("known"):
+        tstatus = (tw.get("status") or "").upper()
+        prog = tw.get("progress") if isinstance(tw.get("progress"), dict) else {}
+        phase = prog.get("phase") or disk.get("phase")
+        if phase:
+            REGISTRY.update(rid, phase=phase)
+
+        if "COMPLETED" in tstatus or tstatus.endswith("COMPLETED"):
+            # Prefer disk PASS if present (already handled above when phase finalized)
+            REGISTRY.update(rid, status="done", phase=phase or disk.get("phase") or "done")
+            info.update(reconciled=True, status="done", phase=phase, source="temporal")
+            return info
+
+        if any(x in tstatus for x in ("FAILED", "TERMINATED", "TIMED_OUT", "CANCELED", "CANCELLED")):
+            # Disk PASS already returned above; here Temporal failed without final export
+            if disk.get("has_besteffort"):
+                REGISTRY.update(
+                    rid, status="failed",
+                    error=(rec.get("error") or "Temporal workflow ended; best-effort artifacts on disk."),
+                    phase=phase,
+                )
+            else:
+                REGISTRY.update(
+                    rid, status="failed",
+                    error=rec.get("error") or f"Temporal workflow {tstatus}",
+                    phase=phase,
+                )
+            info.update(reconciled=True, status="failed", phase=phase, source="temporal")
+            return info
+
+        if "RUNNING" in tstatus or tstatus in ("CONTINUED_AS_NEW",):
+            REGISTRY.update(rid, status="running", phase=phase)
+            info.update(reconciled=True, status="running", phase=phase, source="temporal")
+            return info
+
+    # Mid-flight disk phase without terminal
+    if disk.get("phase") in ("rlm_done", "rlm_design", "host_finalize"):
+        REGISTRY.update(rid, status="running", phase=disk.get("phase"))
+        info.update(reconciled=True, status="running", phase=disk.get("phase"), source="disk_phase")
+        return info
+
+    info.update(reconciled=True, status=cur, phase=disk.get("phase"), source="registry")
+    return info
+
+
+def _liveness_snapshot(rid: str, log_path: Path = None, all_imgs: list = None) -> dict:
+    """Multi-signal freshness. Never use only first 5 renders."""
+    newest = 0.0
+    sources = []
+    try:
+        imgs = all_imgs if all_imgs is not None else _renders_for_run(run_id=rid, limit=None)
+        for p in imgs or []:
+            try:
+                t = p.stat().st_mtime
+                if t > newest:
+                    newest = t
+                    sources.append("render")
+            except Exception:
+                pass
+    except Exception:
+        pass
+    if log_path and getattr(log_path, "is_file", lambda: False)():
+        try:
+            t = log_path.stat().st_mtime
+            if t >= newest:
+                newest = t
+                sources.append("log")
+        except Exception:
+            pass
+    try:
+        from temporal_harness import tracer
+        ev = tracer.last_event(rid) or {}
+        ts = float(ev.get("ts") or 0)
+        if ts > newest:
+            newest = ts
+            sources.append("tracer")
+    except Exception:
+        pass
+    try:
+        st_path = EXPORTS / rid / ".pipeline_state.json"
+        if st_path.is_file():
+            t = st_path.stat().st_mtime
+            if t > newest:
+                newest = t
+                sources.append("pipeline_state")
+    except Exception:
+        pass
+    age = (time.time() - newest) if newest else None
+    return {
+        "newest_ts": newest,
+        "age_s": age,
+        "sources": sources,
+    }
+
+
+def _quiet_banner(age_s: float, phase: str = None, last_tool: str = None) -> str:
+    """Honest UI: long silence is usually LLM/host work, not Temporal death."""
+    phase_bit = f" Phase: <code>{html.escape(str(phase))}</code>." if phase else ""
+    tool_bit = f" Last tool: <code>{html.escape(str(last_tool))}</code>." if last_tool else ""
+    return (
+        f"<div class='banner w'><b>Quiet (no new preview for {int(age_s)}s)</b> — "
+        f"backend may still be designing (long LLM step, custom CadQuery, or host verify). "
+        f"This is <b>not</b> the same as a Temporal crash. "
+        f"Check Board timeline / Temporal Web UI / worker log."
+        f"{phase_bit}{tool_bit} "
+        f"Exports appear after Geometry PASS or best-effort salvage.</div>"
+    )
 
 
 def _status_payload(run_id: str = None) -> dict:
@@ -1320,33 +1749,51 @@ def _status_payload(run_id: str = None) -> dict:
                 f"{rend}{forms}"
             )
 
-    # Stall signal: registry says running but artifacts have not advanced for a while
-    stalled = False
-    stall_note = ""
-    if (st.get("status") or "") in ("running", "queued") and rid:
+    # Liveness: long silence is "quiet" (still running), NOT "Temporal crashed".
+    # Only after multi-signal silence AND Temporal not RUNNING would we escalate.
+    quiet = False
+    quiet_note = ""
+    live_status = st.get("status") or "idle"
+    phase = st.get("phase")
+    last_tool = None
+    age_s = None
+    if live_status in ("running", "queued", "quiet") and rid:
+        live = _liveness_snapshot(rid, log_path=log_path, all_imgs=all_imgs)
+        age_s = live.get("age_s")
         try:
-            newest = 0.0
-            if all_imgs:
-                newest = max(p.stat().st_mtime for p in all_imgs[:5])
-            if log_path and log_path.is_file():
-                newest = max(newest, log_path.stat().st_mtime)
-            if newest and (time.time() - newest) > 180:
-                stalled = True
-                stall_note = (
-                    f"No new renders/log for {int(time.time() - newest)}s — "
-                    f"run may be stalled (Temporal heartbeat timeout, dual stack, or LLM hang). "
-                    f"Check /temporal and logs/. Exports only appear after PASS or salvage."
-                )
+            from temporal_harness import tracer
+            ev = tracer.last_event(rid) or {}
+            last_tool = ev.get("tool") or ev.get("event_type")
+            if not phase:
+                det = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
+                phase = (det or {}).get("phase") or phase
         except Exception:
             pass
-    if stalled:
-        final_html = (
-            f"<div class='banner w'><b>STALLED?</b> {html.escape(stall_note)}</div>"
-            + (final_html or "")
-        )
+        # Quiet threshold 180s: banner only. Status stays running/quiet (JS keeps polling).
+        if age_s is not None and age_s > 180:
+            quiet = True
+            quiet_note = (
+                f"No new preview/log/tracer event for {int(age_s)}s — "
+                f"usually a long LLM or host finalize step, not a crash."
+            )
+            live_status = "quiet"
+            final_html = _quiet_banner(age_s, phase=phase, last_tool=last_tool) + (final_html or "")
+        # If disk already finalized mid-poll, force done UI (reconcile may have just run)
+        disk = _disk_run_snapshot(rid)
+        if disk.get("phase") == "finalized" or disk.get("has_final_export"):
+            live_status = "done"
+            quiet = False
+            if not final_html or "Quiet" in (final_html or ""):
+                title = disk.get("title") or rid
+                final_html = (
+                    f"<div class='section-card'><h2>Run complete (from disk)</h2>"
+                    f"<p>Title: <b>{html.escape(str(title))}</b> · Geometry <b class='ok'>PASS</b></p>"
+                    f"<p class='note'>Reconciled from exports — Temporal/UI watcher may still be catching up. "
+                    f"Open <a href='/review'>Review</a> for product PASS.</p></div>"
+                )
 
     return {
-        "status": "stalled" if stalled else (st.get("status") or "idle"),
+        "status": live_status,
         "prompt": st.get("prompt"),
         "mode": st.get("mode"),
         "workflow_id": st.get("workflow_id"),
@@ -1364,15 +1811,21 @@ def _status_payload(run_id: str = None) -> dict:
         "final_html": final_html,
         "review_html": review_html,
         "product_badge": product_badge,
-        "review_key": rk,
+        "review_key": rk or st.get("review_key"),
         "gallery_url": gallery_url,
         "render_count": n_all,
         "step_count": len(steps),
-        "stalled": stalled,
-        "stall_note": stall_note,
+        "quiet": quiet,
+        "quiet_note": quiet_note,
+        "stalled": False,  # deprecated false-alarm; kept key for old clients
+        "stall_note": "",
+        "phase": phase,
+        "last_tool": last_tool,
+        "artifact_age_s": age_s,
         "artifact_hint": (
-            "Live trace: logs/ + renders/<run_id>/. "
-            "STL/STEP under exports/<run_id>/ only after PASS or best-effort salvage."
+            "Live: logs/ + renders/<run_id>/ + Board timeline. "
+            "STL/STEP under exports/<run_id>/ after Geometry PASS or salvage. "
+            "Quiet ≠ crashed — Temporal may still be running."
         ),
     }
 
@@ -1405,12 +1858,13 @@ def _status_page(run_id: str = None) -> bytes:
 <div id="live-root" data-status="{html.escape(str(st.get('status') or 'idle'))}" data-run-id="{rid_attr}">
   <div class="status-head">
     <h1>This run</h1>
-    <span id="live-status-label" class="badge {'live' if st.get('status') in ('running','queued') else 'off'}">{html.escape(str(st.get('status') or 'idle'))}</span>
+    <span id="live-status-label" class="badge {'live' if st.get('status') in ('running','queued','quiet') else ('on' if st.get('status')=='done' else 'off')}">{html.escape(str(st.get('status') or 'idle'))}</span>
     <span id="live-product-badge">{badge}</span>
     <a class="btn" href="/board" style="text-decoration:none">All jobs →</a>
   </div>
   <p class="note"><b>Run:</b> <code id="live-run-id">{rid_attr or '—'}</code>
      · <b>Prompt:</b> {html.escape(str(st.get('prompt') or '—'))}</p>
+  <p class="note" id="live-phase"></p>
   <div id="live-mode">{payload.get('mode_html') or ''}</div>
 
   <div class="tabs" role="tablist" style="display:flex;gap:8px;flex-wrap:wrap;margin:16px 0 12px">
@@ -2276,36 +2730,103 @@ def _apply_temporal_result(res, run_id=None):
 
 
 def _await_temporal_result(workflow_id):
-    """Block (in the watcher daemon thread) until the Temporal workflow finishes; return its result
-    dict. Raises on workflow failure/termination, missing workflow, or dual-stack confusion.
+    """Block until Temporal finishes OR disk shows finalized PASS.
 
-    Critical: describe first. A ghost `running` UI with `workflow not found` (wrong Temporal on
-    :7233, or expired run) used to hang forever on handle.result()."""
+    Polls describe + disk every few seconds so a long RLM does not depend on a single
+    50-minute wait_for that marks the UI failed while Temporal is still healthy.
+    """
     import asyncio
     from temporalio.client import Client
     _, _, addr = _temporal_grpc_addr()
     ns = os.environ.get("TEMPORAL_NAMESPACE", "default")
+    deadline = time.time() + 3 * 60 * 60  # 3h hard ceiling (budget is money/tokens)
 
     async def _go():
         client = await Client.connect(addr, namespace=ns)
         handle = client.get_workflow_handle(workflow_id)
-        try:
-            desc = await handle.describe()
-            status = getattr(getattr(desc, "status", None), "name", None) or str(
-                getattr(desc, "status", ""))
-            # Terminal-ish statuses still allow result(); NOT_FOUND is the ghost case.
-            _ = status
-        except Exception as e:
-            msg = str(e).lower()
-            if "not found" in msg or "notfound" in msg or "unknown workflow" in msg:
-                raise RuntimeError(
-                    f"workflow {workflow_id!r} not found on {addr} (namespace={ns}). "
-                    f"Usually dual Temporal stacks (UI on one port, worker on another) or a "
-                    f"foreign process on the same port. Use one stack only: "
-                    f"`./scripts/forgecad down` then `./scripts/forgecad up`, or direct mode."
-                ) from e
-            # describe may fail on older SDKs — fall through to result()
-        return await asyncio.wait_for(handle.result(), timeout=50 * 60)
+        while time.time() < deadline:
+            # Disk finished first (host_finalize wrote exports) — UI can complete without result()
+            disk = _disk_run_snapshot(workflow_id)
+            if disk.get("phase") == "finalized" or disk.get("has_final_export"):
+                return {
+                    "ok": True,
+                    "build": {
+                        "ok": True,
+                        "result": {
+                            "ok": True,
+                            "title": disk.get("title"),
+                            "verdict": "PASS",
+                            "geometry_status": "PASS",
+                            "trust_tier": "needs_review",
+                            "log_file": disk.get("log_file"),
+                            "exports": [
+                                str(EXPORTS / workflow_id / n)
+                                for n in (disk.get("exports") or [])
+                                if n.startswith("output_")
+                            ],
+                            "phase": "finalized",
+                        },
+                    },
+                    "export": {"ok": True, "files": disk.get("exports") or []},
+                    "from_disk": True,
+                }
+            try:
+                desc = await handle.describe()
+                status = getattr(getattr(desc, "status", None), "name", None) or str(
+                    getattr(desc, "status", ""))
+                su = str(status).upper()
+                if "RUNNING" in su or su in ("CONTINUED_AS_NEW", ""):
+                    await asyncio.sleep(4.0)
+                    continue
+                # Terminal — fetch result (may raise WorkflowFailureError)
+                return await handle.result()
+            except Exception as e:
+                msg = str(e).lower()
+                if "not found" in msg or "notfound" in msg or "unknown workflow" in msg:
+                    # Last chance disk
+                    disk = _disk_run_snapshot(workflow_id)
+                    if disk.get("has_final_export") or disk.get("phase") == "finalized":
+                        return {
+                            "ok": True,
+                            "build": {"ok": True, "result": {
+                                "ok": True, "title": disk.get("title"),
+                                "verdict": "PASS", "geometry_status": "PASS",
+                                "exports": disk.get("exports"), "phase": "finalized",
+                            }},
+                            "from_disk": True,
+                        }
+                    raise RuntimeError(
+                        f"workflow {workflow_id!r} not found on {addr} (namespace={ns}). "
+                        f"Usually dual Temporal stacks. Use one stack only."
+                    ) from e
+                # Other errors: if disk PASS, still succeed
+                disk = _disk_run_snapshot(workflow_id)
+                if disk.get("has_final_export") or disk.get("phase") == "finalized":
+                    return {
+                        "ok": True,
+                        "build": {"ok": True, "result": {
+                            "ok": True, "title": disk.get("title"),
+                            "verdict": "PASS", "geometry_status": "PASS",
+                            "phase": "finalized",
+                        }},
+                        "from_disk": True,
+                    }
+                raise
+        # Deadline: disk or fail
+        disk = _disk_run_snapshot(workflow_id)
+        if disk.get("has_final_export") or disk.get("phase") == "finalized":
+            return {
+                "ok": True,
+                "build": {"ok": True, "result": {
+                    "ok": True, "title": disk.get("title"),
+                    "verdict": "PASS", "geometry_status": "PASS", "phase": "finalized",
+                }},
+                "from_disk": True,
+            }
+        raise TimeoutError(
+            f"workflow {workflow_id} still open after 3h watcher ceiling; "
+            f"check Temporal UI and exports/{workflow_id}/"
+        )
 
     return asyncio.run(_go())
 
@@ -2369,22 +2890,88 @@ def _watch_temporal(prompt, workflow_id, user_id="default"):
         _ingest_quietly()
 
 
+_WATCHERS: dict = {}  # workflow_id -> Thread
+
+
 def _start_watch_thread(prompt, workflow_id, user_id="default"):
-    """Spawn Temporal watcher daemon for one workflow (multi-run: one thread per workflow)."""
+    """Spawn Temporal watcher daemon for one workflow (multi-run: one thread per workflow).
+
+    Idempotent: if a watcher for this workflow_id is already alive, do not start another.
+    """
     global _WATCH_THREAD
-    t = threading.Thread(target=_watch_temporal, args=(prompt, workflow_id, user_id), daemon=True)
-    _WATCH_THREAD = t  # last watcher (compat); capacity uses REGISTRY
+    existing = _WATCHERS.get(workflow_id)
+    if existing is not None and existing.is_alive():
+        return existing
+    t = threading.Thread(
+        target=_watch_temporal, args=(prompt, workflow_id, user_id),
+        name=f"watch-{workflow_id[-12:]}", daemon=True,
+    )
+    _WATCHERS[workflow_id] = t
+    _WATCH_THREAD = t  # last watcher (compat)
     t.start()
     return t
+
+
+def _reattach_temporal_watchers():
+    """On UI boot: reattach watchers for active Temporal runs from persisted registry + disk.
+
+    Without this, a UI restart leaves Temporal finishing while Live stays forever 'running'
+    and the old STALLED banner appears.
+    """
+    try:
+        if REGISTRY is None:
+            return
+        # Registry active temporal
+        for rec in REGISTRY.list_runs(limit=30):
+            if not str(rec.get("mode") or "").startswith("temporal"):
+                continue
+            if rec.get("status") not in ("running", "queued", "quiet"):
+                continue
+            wid = rec.get("workflow_id") or rec.get("run_id")
+            if not wid:
+                continue
+            _start_watch_thread(rec.get("prompt") or wid, wid, rec.get("user_id") or "default")
+        # Disk: export dirs with no terminal registry row but mid-flight state
+        try:
+            for d in EXPORTS.iterdir():
+                if not d.is_dir() or not d.name.startswith("forgecad-ui-"):
+                    continue
+                rid = d.name
+                rec = REGISTRY.get(rid)
+                st_path = d / ".pipeline_state.json"
+                phase = None
+                if st_path.is_file():
+                    try:
+                        phase = json.loads(st_path.read_text(encoding="utf-8")).get("phase")
+                    except Exception:
+                        phase = None
+                if phase == "finalized" or any(d.glob("output_*.stl")):
+                    REGISTRY.ensure(rid, mode="temporal", status="running",
+                                    prompt=rid, phase=phase)
+                    _reconcile_run(rid)
+                    continue
+                if phase in ("rlm_done",) or st_path.is_file():
+                    if not rec or rec.get("status") in ("running", "queued", "quiet", None):
+                        REGISTRY.ensure(rid, mode="temporal", status="running",
+                                        prompt=rid, phase=phase)
+                        _start_watch_thread(rid, rid, "default")
+        except Exception:
+            pass
+    except Exception as e:
+        print(f"[ui] reattach watchers skipped: {e}", file=sys.stderr)
 
 
 def _run_is_busy() -> bool:
     """True when we cannot accept another run (at concurrent capacity).
 
     Multi-run: capacity from FORGECAD_MAX_CONCURRENT_RUNS via REGISTRY.
-    Legacy single-run fallback if registry missing.
+    Always prunes ghost actives first (Live can show done while ghosts still block).
     """
     if REGISTRY is not None:
+        try:
+            REGISTRY.prune_stale_active(force_clear_abandoned=True)
+        except Exception:
+            pass
         return not REGISTRY.can_start()
     with _LOCK:
         status = _RUN.get("status")
@@ -2395,6 +2982,42 @@ def _run_is_busy() -> bool:
         t = _WATCH_THREAD
         return bool(t is not None and t.is_alive())
     return True
+
+
+def _capacity_error_html() -> str:
+    """Explain *who* blocks capacity — Live 'done' rows are not the same as registry slots."""
+    cap = REGISTRY.max_concurrent() if REGISTRY else 1
+    blockers = []
+    try:
+        blockers = REGISTRY.blocking_runs() if REGISTRY else []
+    except Exception:
+        blockers = []
+    rows = "".join(
+        f"<li><code>{html.escape(str(b.get('run_id')))}</code> · "
+        f"{html.escape(str(b.get('status')))} · "
+        f"{html.escape(str(b.get('prompt') or '')[:80])} "
+        f"<span class='note'>({html.escape(str(b.get('age_s')))}s old)</span></li>"
+        for b in blockers
+    ) or "<li class='note'>(no active rows after prune — retry)</li>"
+    return f"""
+<div class="section-card">
+  <h1 class="err">At concurrent capacity ({cap})</h1>
+  <p>The lobby is full of <b>registry slots</b>, not necessarily live CAD work.
+  Live can show jobs as <b>done</b> while ghost <code>running</code>/<code>queued</code>
+  tickets still sit in <code>sessions/ui_runs.json</code> and block new designs.</p>
+  <p><b>Slots holding capacity now:</b></p>
+  <ul>{rows}</ul>
+  <p class="note">
+    <a href="/board">Open Live board</a> ·
+    <a href="/api/runs">JSON /api/runs</a> ·
+    Clear ghosts: <code>./scripts/forgecad runs clear</code>
+    or <form method="POST" action="/api/runs/clear-stale" style="display:inline">
+      <button type="submit" class="secondary">Clear abandoned slots</button>
+    </form>
+  </p>
+  <p class="note">Or raise <code>FORGECAD_MAX_CONCURRENT_RUNS</code> (only if you truly need more parallel jobs).</p>
+</div>
+"""
 
 
 def _runs_api_list(user_id=None):
@@ -2670,12 +3293,19 @@ class Handler(BaseHTTPRequestHandler):
                                content_type="application/json; charset=utf-8")
         elif parsed.path == "/api/health":
             tstat = _temporal_status()
+            if REGISTRY is not None:
+                try:
+                    REGISTRY.prune_stale_active(force_clear_abandoned=True)
+                except Exception:
+                    pass
             health = {
                 "ok": True,
                 "ui": True,
                 "temporal": tstat,
                 "active_runs": REGISTRY.active_count() if REGISTRY else 0,
                 "max_concurrent": REGISTRY.max_concurrent() if REGISTRY else 1,
+                "blocking_runs": REGISTRY.blocking_runs() if REGISTRY else [],
+                "registry_file": str(Path(__file__).resolve().parent / "sessions" / "ui_runs.json"),
             }
             self._send(json.dumps(health).encode("utf-8"),
                        content_type="application/json; charset=utf-8")
@@ -2787,12 +3417,38 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send(_page(auth_pages.register_body(str(e)), title="ForgeCAD — Register"))
             return
+        if self.path.startswith("/api/runs/clear-stale") or self.path.startswith("/runs/clear-stale"):
+            # Free capacity: cancel ghost actives (or mark done if disk finished).
+            cleared = []
+            if REGISTRY is not None:
+                try:
+                    REGISTRY.prune_stale_active(force_clear_abandoned=True)
+                    cleared = REGISTRY.clear_all_active(
+                        reason="cleared via UI /api/runs/clear-stale")
+                except Exception as e:
+                    self._send(json.dumps({"ok": False, "error": str(e)}).encode(),
+                               code=500, content_type="application/json; charset=utf-8")
+                    return
+            # Prefer redirect to Design if form POST from browser
+            accept = (self.headers.get("Accept") or "")
+            if "text/html" in accept or "application/x-www-form-urlencoded" in (
+                    self.headers.get("Content-Type") or ""):
+                self._send(_page(
+                    f"<h1>Capacity slots cleared</h1>"
+                    f"<p>{len(cleared)} slot(s) released.</p>"
+                    f"<pre class='box'>{html.escape(json.dumps(cleared, indent=2))}</pre>"
+                    f"<p><a href='/'>New design →</a> · <a href='/board'>Board</a></p>",
+                    title="ForgeCAD — Slots cleared"))
+            else:
+                self._send(json.dumps({"ok": True, "cleared": cleared}).encode(),
+                           content_type="application/json; charset=utf-8")
+            return
         if self.path.startswith("/temporal/start"):
             ok, msg = _start_temporal_stack()
             self._send(_temporal_page(("OK — " if ok else "Could not start — ") + msg))
             return
         if self.path.startswith("/temporal/stop"):
-            _stop_temporal_stack()
+            _stop_temporal_stack(force=True)
             self._send(_temporal_page("Temporal stopped."))
             return
         if self.path.startswith("/review"):
@@ -2864,11 +3520,7 @@ class Handler(BaseHTTPRequestHandler):
                 if q and a:
                     established_qa.append({"question": q, "answer": a})
             if _run_is_busy():
-                cap = REGISTRY.max_concurrent() if REGISTRY else 1
-                self._send(_page(
-                    f"<p class='err'>At concurrent capacity ({cap} runs). "
-                    f"Wait for one to finish or raise <code>FORGECAD_MAX_CONCURRENT_RUNS</code>. "
-                    f"<a href='/status'>status</a> · <a href='/api/runs'>/api/runs</a></p>"))
+                self._send(_page(_capacity_error_html(), title="ForgeCAD — Capacity"))
                 return
 
             # Never submit durable runs into a dual/foreign Temporal stack — ghost "running"
@@ -2937,6 +3589,26 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     port = int(os.environ.get("FORGECAD_UI_PORT", "8765"))
+    try:
+        if REGISTRY is not None:
+            ch = REGISTRY.prune_stale_active(force_clear_abandoned=True)
+            n = REGISTRY.active_count()
+            print(f"[ui] registry prune: {len(ch)} change(s); active_slots={n}/{REGISTRY.max_concurrent()}",
+                  flush=True)
+            for c in ch[:8]:
+                print(f"     {c.get('run_id')}: {c.get('old_status')}→{c.get('new_status')} ({c.get('reason')})",
+                      flush=True)
+            blockers = REGISTRY.blocking_runs()
+            if blockers:
+                print(f"[ui] still blocking capacity: {[b['run_id'] for b in blockers]}", flush=True)
+                print("[ui] free slots with: ./scripts/forgecad runs clear", flush=True)
+    except Exception as e:
+        print(f"[ui] registry prune skipped: {e}", flush=True)
+    try:
+        _reattach_temporal_watchers()
+        print("[ui] reattached Temporal watchers / reconciled disk runs", flush=True)
+    except Exception as e:
+        print(f"[ui] reattach skipped: {e}", flush=True)
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(f"ForgeCAD UI running at http://127.0.0.1:{port}/  (local only; Ctrl+C to stop)", flush=True)
     try:
@@ -2945,7 +3617,8 @@ def main():
         print("\nshutting down.")
         srv.shutdown()
     finally:
-        _stop_temporal_stack()   # clean up any Temporal server/worker the UI started
+        # Do not force-kill worker if durable runs active (FORGECAD_KEEP_WORKER=1 default)
+        _stop_temporal_stack(force=False)
 
 
 if __name__ == "__main__":

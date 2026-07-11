@@ -1,0 +1,68 @@
+{
+  "run_key": "ui-1783766328677",
+  "prompt": "design a centrifugal compressor impleller of industry standard with the curve fans and all",
+  "title": "Centrifugal Compressor Impeller",
+  "geometry_status": "PASS",
+  "geometry_checks": [
+    {
+      "detail": "volume = 37950031.3018 mm^3",
+      "name": "positive_volume",
+      "passed": true
+    },
+    {
+      "detail": "closed mesh (no boundary holes)",
+      "name": "watertight",
+      "passed": true
+    },
+    {
+      "detail": "1 connected component(s), expected exactly 1",
+      "name": "component_count",
+      "passed": true
+    },
+    {
+      "detail": "0 self-colliding triangle(s)",
+      "name": "no_self_intersections",
+      "passed": true
+    },
+    {
+      "detail": "fused volume 37950031.3 mm^3 vs floor 37977154.8 mm^3 (largest body 'impeller' minus cuts)",
+      "name": "no_dropped_body",
+      "passed": true
+    },
+    {
+      "detail": "model's largest extent 1000.0 mm vs limit 1150.0 mm (from '1m')",
+      "name": "size_envelope",
+      "passed": true
+    }
+  ],
+  "fidelity_status": "unavailable",
+  "fidelity_notes": "fidelity_unavailable: no intent provided",
+  "fidelity_missing": [],
+  "trust_tier": "needs_review",
+  "verdict": "PASS",
+  "render_paths": [
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783766328677/output_Centrifugal_Compressor_Impeller.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783766328677/solid-232506a8.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783766328677/solid-712411c2.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783766328677/solid-cfff00ac.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783766328677/solid-51979621.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783766328677/solid-3bbe1b3a.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783766328677/solid-5f4b8088.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783766328677/solid-18bc744c.png"
+  ],
+  "export_paths": [
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783766328677/output_Centrifugal_Compressor_Impeller.stl",
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783766328677/output_Centrifugal_Compressor_Impeller.step",
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783766328677/output_Centrifugal_Compressor_Impeller.handoff.json",
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783766328677/output_Centrifugal_Compressor_Impeller.cq.py"
+  ],
+  "log_file": "/Users/makumar/Documents/forgecad_v5/logs/geometry_planning_2026-07-11T10-39-08-754Z.jsonl",
+  "review_reasons": [
+    "trust_tier=needs_review (not auto-certified)"
+  ],
+  "human_status": "pending",
+  "auto_final_ok": false,
+  "form_status": "unavailable",
+  "created_at": 1783766955.860279,
+  "updated_at": 1783766955.860279
+}

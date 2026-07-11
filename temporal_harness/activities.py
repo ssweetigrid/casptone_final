@@ -29,7 +29,9 @@ from temporalio import activity
 REQUIRED_ACTIVITY_NAMES = (
     "create_run_activity",
     "clarify_activity",
-    "run_pipeline_activity",
+    "rlm_design_activity",
+    "host_finalize_activity",
+    "run_pipeline_activity",  # back-compat full pipeline
     "export_finalize_activity",
     "ingest_activity",
 )
@@ -211,71 +213,44 @@ def _start_heartbeat_thread(rid: str, stop: threading.Event, interval_s: float =
     return hb, hb_ok, hb_errors
 
 
-@activity.defn
-def run_pipeline_activity(prompt: str, qa: list, reference_image_path: str = None) -> dict:
-    """Full RLM + host pipeline. Heartbeats stream last tracer events into Temporal UI.
-
-    On failure: write review + attempt checkpoint salvage so exports/ is not left empty forever.
-    Activity name kept as run_pipeline_activity for back-compat with older workers/docs.
-    """
-    root = _ensure_path()
-    import orchestrator
+def _run_long_activity(rid: str, prompt: str, phase: str, fn):
+    """Shared wrapper: main-thread + context-aware HB thread around a long callable."""
     from temporal_harness import tracer
 
-    rid = activity.info().workflow_id
-    os.environ["FORGECAD_RUN_LABEL"] = rid
-    os.environ["FORGECAD_RUN_ID"] = rid
-    # user attribution for cost dashboard (set by UI/worker env)
-    if not os.environ.get("FORGECAD_USER_ID"):
-        os.environ["FORGECAD_USER_ID"] = os.environ.get("FORGECAD_USER", "default")
-    tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_pipeline_start"})
-
-    # Immediate heartbeat on the activity thread (does not depend on the HB thread)
+    tracer.emit(rid, "pipeline_phase", detail={"phase": f"{phase}_start"})
     try:
-        activity.heartbeat({"run_id": rid, "phase": "pipeline_start", "ts": time.time()})
+        activity.heartbeat({"run_id": rid, "phase": f"{phase}_start", "ts": time.time()})
     except Exception as e:
-        print(f"[forgecad-hb] initial main-thread heartbeat failed: {e}", file=sys.stderr, flush=True)
+        msg = str(e)
+        print(f"[forgecad-hb] initial main-thread heartbeat failed: {e}",
+              file=sys.stderr, flush=True)
+        if "Not in activity context" in msg:
+            raise RuntimeError(
+                "FATAL: activity heartbeat has no context — worker is misconfigured. "
+                "Restart worker with current code."
+            ) from e
 
     stop = threading.Event()
     hb, hb_ok, hb_errors = _start_heartbeat_thread(rid, stop, interval_s=8.0)
-    result = None
-    err = None
     try:
-        result = orchestrator.run_pipeline(
-            prompt, qa or [], reference_image_path=reference_image_path, run_label=rid,
-        )
-        # Final main-thread heartbeat before return
+        result = fn()
         try:
             activity.heartbeat({
-                "run_id": rid, "phase": "pipeline_done",
-                "ok": bool(isinstance(result, dict) and result.get("ok")),
+                "run_id": rid, "phase": f"{phase}_done",
+                "ok": bool(isinstance(result, dict) and result.get("ok", True)),
                 "hb_ok_count": hb_ok.get("n"),
                 "ts": time.time(),
             })
         except Exception:
             pass
-        tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_pipeline_ok",
-                                                   "hb_ok_count": hb_ok.get("n")},
-                    verdict="PASS" if (isinstance(result, dict) and result.get("ok")) else None)
-        return {
-            "ok": True,
-            "result": result if isinstance(result, dict) else {"ok": True},
-            "hb_ok_count": hb_ok.get("n"),
-        }
-    except orchestrator.PipelineError as e:
-        err = f"PipelineError: {e}"
-        tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_pipeline_fail", "error": str(e)})
-        arts = _write_failure_artifacts(
-            rid, prompt, err,
-            result={"log_file": getattr(e, "log_file", None)})
-        return {"ok": False, "error": err, "artifacts": arts, "hb_ok_count": hb_ok.get("n")}
-    except Exception as e:
-        err = f"{type(e).__name__}: {e}"
         tracer.emit(rid, "pipeline_phase",
-                    detail={"phase": "rlm_pipeline_error", "error": err})
-        arts = _write_failure_artifacts(rid, prompt, err)
-        return {"ok": False, "error": err, "artifacts": arts, "hb_ok_count": hb_ok.get("n"),
-                "hb_errors_tail": (hb_errors or [])[-5:]}
+                    detail={"phase": f"{phase}_ok", "hb_ok_count": hb_ok.get("n")},
+                    verdict="PASS" if (isinstance(result, dict) and result.get("ok", True)) else None)
+        if isinstance(result, dict):
+            result = {**result, "hb_ok_count": hb_ok.get("n")}
+        return result
+    except Exception:
+        raise
     finally:
         stop.set()
         try:
@@ -284,10 +259,154 @@ def run_pipeline_activity(prompt: str, qa: list, reference_image_path: str = Non
             pass
         if hb_ok.get("n", 0) == 0:
             print(
-                f"[forgecad-hb] WARNING: zero successful heartbeats for {rid}. "
+                f"[forgecad-hb] WARNING: zero successful heartbeats for {rid} phase={phase}. "
                 f"errors={hb_errors[:3]!r}. Temporal will kill long runs.",
                 file=sys.stderr, flush=True,
             )
+
+
+@activity.defn
+def rlm_design_activity(prompt: str, qa: list, reference_image_path: str = None) -> dict:
+    """Coarse stage: RLM design loop only. Persists pipeline state for host_finalize.
+
+    Heartbeats carry last tracer tool/verdict. Geometry slot may queue this activity
+    (FORGECAD_GEOMETRY_PARALLELISM) while still heartbeating (phase=queued_for_geometry).
+    """
+    root = _ensure_path()
+    import orchestrator
+    from temporal_harness import tracer
+
+    rid = activity.info().workflow_id
+    os.environ["FORGECAD_RUN_LABEL"] = rid
+    os.environ["FORGECAD_RUN_ID"] = rid
+    if not os.environ.get("FORGECAD_USER_ID"):
+        os.environ["FORGECAD_USER_ID"] = os.environ.get("FORGECAD_USER", "default")
+
+    def _hb(detail):
+        try:
+            activity.heartbeat(detail)
+        except Exception:
+            pass
+
+    def _work():
+        # geometry_slot is inside run_rlm_design; pass heartbeat via env side-channel is hard —
+        # slot already heartbeats only when caller wraps. We rely on HB thread during wait
+        # because acquire polls 0.5s and run may block before RLM starts. Emit phase first.
+        tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_design"})
+        return orchestrator.run_rlm_design(
+            prompt, qa or [], reference_image_path=reference_image_path, run_label=rid,
+        )
+
+    try:
+        result = _run_long_activity(rid, prompt, "rlm_design", _work)
+        if isinstance(result, dict) and result.get("ok"):
+            return result
+        return result if isinstance(result, dict) else {"ok": True, "result": result}
+    except orchestrator.PipelineError as e:
+        err = f"PipelineError: {e}"
+        tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_design_fail", "error": str(e)})
+        arts = _write_failure_artifacts(
+            rid, prompt, err, result={"log_file": getattr(e, "log_file", None)})
+        return {"ok": False, "error": err, "artifacts": arts,
+                "checkpoint_path": os.environ.get("FORGECAD_CHECKPOINT_FILE")}
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+        tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_design_error", "error": err})
+        arts = _write_failure_artifacts(rid, prompt, err)
+        return {"ok": False, "error": err, "artifacts": arts}
+
+
+@activity.defn
+def host_finalize_activity(run_id: str, rlm_result: dict = None) -> dict:
+    """Coarse stage: token gate + authoritative build/verify + render/export.
+
+    Retriable — rebuilds from saved pipeline state (plan + HMAC secret on host disk).
+    """
+    root = _ensure_path()
+    import orchestrator
+    from temporal_harness import tracer
+
+    rid = run_id or activity.info().workflow_id
+    os.environ["FORGECAD_RUN_LABEL"] = rid
+    os.environ["FORGECAD_RUN_ID"] = rid
+
+    def _work():
+        tracer.emit(rid, "pipeline_phase", detail={"phase": "host_finalize"})
+        try:
+            st = orchestrator.load_pipeline_state(rid)
+        except Exception as e:
+            # Fall back to in-memory fields from rlm_result if state file missing
+            if isinstance(rlm_result, dict) and rlm_result.get("state_path"):
+                import json
+                from pathlib import Path
+                p = Path(rlm_result["state_path"])
+                if p.exists():
+                    st = json.loads(p.read_text(encoding="utf-8"))
+                else:
+                    raise FileNotFoundError(f"pipeline state missing for {rid}: {e}") from e
+            else:
+                raise
+        return orchestrator.host_finalize(rid, st)
+
+    try:
+        result = _run_long_activity(rid, rid, "host_finalize", _work)
+        if isinstance(result, dict):
+            return {"ok": bool(result.get("ok")), "result": result, **{k: v for k, v in result.items() if k != "ok"}}
+        return {"ok": True, "result": result}
+    except orchestrator.PipelineError as e:
+        err = f"PipelineError: {e}"
+        tracer.emit(rid, "pipeline_phase", detail={"phase": "host_finalize_fail", "error": str(e)})
+        arts = _write_failure_artifacts(
+            rid, "", err, result={"log_file": getattr(e, "log_file", None)})
+        return {"ok": False, "error": err, "artifacts": arts}
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+        tracer.emit(rid, "pipeline_phase", detail={"phase": "host_finalize_error", "error": err})
+        arts = _write_failure_artifacts(rid, "", err)
+        return {"ok": False, "error": err, "artifacts": arts}
+
+
+@activity.defn
+def run_pipeline_activity(prompt: str, qa: list, reference_image_path: str = None) -> dict:
+    """Full RLM + host pipeline (back-compat). Prefer rlm_design + host_finalize stages.
+
+    On failure: write review + attempt checkpoint salvage so exports/ is not left empty forever.
+    """
+    root = _ensure_path()
+    import orchestrator
+    from temporal_harness import tracer
+
+    rid = activity.info().workflow_id
+    os.environ["FORGECAD_RUN_LABEL"] = rid
+    os.environ["FORGECAD_RUN_ID"] = rid
+    if not os.environ.get("FORGECAD_USER_ID"):
+        os.environ["FORGECAD_USER_ID"] = os.environ.get("FORGECAD_USER", "default")
+
+    def _work():
+        return orchestrator.run_pipeline(
+            prompt, qa or [], reference_image_path=reference_image_path, run_label=rid,
+        )
+
+    try:
+        result = _run_long_activity(rid, prompt, "pipeline", _work)
+        return {
+            "ok": True,
+            "result": result if isinstance(result, dict) else {"ok": True},
+            "hb_ok_count": (result or {}).get("hb_ok_count") if isinstance(result, dict) else None,
+        }
+    except orchestrator.PipelineError as e:
+        err = f"PipelineError: {e}"
+        tracer.emit(rid, "pipeline_phase", detail={"phase": "rlm_pipeline_fail", "error": str(e)})
+        arts = _write_failure_artifacts(
+            rid, prompt, err,
+            result={"log_file": getattr(e, "log_file", None)})
+        return {"ok": False, "error": err, "artifacts": arts}
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+        tracer.emit(rid, "pipeline_phase",
+                    detail={"phase": "rlm_pipeline_error", "error": err})
+        arts = _write_failure_artifacts(rid, prompt, err)
+        return {"ok": False, "error": err, "artifacts": arts}
 
 
 # Alias for newer naming in docs / workflows that prefer rlm_*

@@ -147,16 +147,28 @@
 
     var label = document.getElementById("live-status-label");
     if (label) {
-      label.textContent = data.status || "?";
+      var st = data.status || "?";
+      // quiet = still running (long LLM); never treat as terminal
+      if (st === "quiet") st = "quiet (designing)";
+      label.textContent = st;
       label.className =
         "badge " +
-        (data.status === "running"
+        (data.status === "running" || data.status === "quiet" || data.status === "queued"
           ? "live"
           : data.status === "done"
             ? "on"
             : data.status === "failed"
               ? "off"
               : "off");
+    }
+    var phaseEl = document.getElementById("live-phase");
+    if (phaseEl) {
+      var bits = [];
+      if (data.phase) bits.push("phase: " + data.phase);
+      if (data.last_tool) bits.push("tool: " + data.last_tool);
+      if (data.artifact_age_s != null && data.artifact_age_s > 30)
+        bits.push("quiet " + Math.round(data.artifact_age_s) + "s");
+      phaseEl.textContent = bits.join(" · ");
     }
 
     var modeEl = document.getElementById("live-mode");
@@ -204,6 +216,8 @@
 
     if (data.status === "done" || data.status === "failed") {
       root.dataset.terminal = "1";
+    } else {
+      root.dataset.terminal = "0";
     }
   }
 
@@ -229,7 +243,12 @@
         var ridEl = document.getElementById("live-run-id");
         if (ridEl && data && data.run_id) ridEl.textContent = data.run_id;
         renderStatus(data);
-        if (data.status === "running" || data.status === "queued") {
+        // quiet = long LLM / host work — keep polling (old "stalled" froze the UI story)
+        if (
+          data.status === "running" ||
+          data.status === "queued" ||
+          data.status === "quiet"
+        ) {
           setTimeout(pollStatus, 2500);
         }
       })
@@ -242,7 +261,7 @@
   var boardFocus = null;
 
   function badgeClass(st) {
-    if (st === "running" || st === "queued") return "live";
+    if (st === "running" || st === "queued" || st === "quiet") return "live";
     if (st === "done") return "on";
     if (st === "failed") return "off";
     return "warn";

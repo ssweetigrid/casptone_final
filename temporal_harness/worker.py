@@ -32,11 +32,16 @@ TASK_QUEUE = os.environ.get("TEMPORAL_TASK_QUEUE", "forgecad")
 
 
 def _threads() -> int:
-    """Concurrent activity threads = concurrent durable runs this process can host."""
+    """Activity thread pool size.
+
+    Prefer FORGECAD_WORKER_THREADS; default 2 for laptop demos (was 4 — too aggressive
+    when each activity runs full CadQuery+Deno). Geometry execution is further limited
+    by FORGECAD_GEOMETRY_PARALLELISM (default 1).
+    """
     try:
-        return max(2, int(os.environ.get("FORGECAD_WORKER_THREADS", "4")))
+        return max(2, int(os.environ.get("FORGECAD_WORKER_THREADS", "2")))
     except Exception:
-        return 4
+        return 2
 
 
 async def main():
@@ -45,6 +50,8 @@ async def main():
     act_list = [
         activities.create_run_activity,
         activities.clarify_activity,
+        activities.rlm_design_activity,
+        activities.host_finalize_activity,
         activities.run_pipeline_activity,
         activities.export_finalize_activity,
         activities.ingest_activity,

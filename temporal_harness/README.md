@@ -11,9 +11,10 @@ record **coarse workflow stages, not every primitive call** — otherwise the ev
 and orchestration gets confused with geometry execution. So we split responsibilities:
 
 1. **Temporal (durable orchestration spine)** — coarse stages per run:
-   `create_run → clarify? → run_pipeline (heartbeats with tool/verdict) → export_finalize → ingest`.
-   Fine RLM steps are **not** Temporal activities (history explosion). Heartbeats + `tracer.emit`
-   give live progress. Needs `temporalio` + a Temporal server. Prefer `./scripts/forgecad up`
+   `create_run → clarify? → rlm_design (heartbeats) → host_finalize → export_finalize → ingest`.
+   Fine RLM tool steps are **not** Temporal activities (history explosion). Heartbeats + `tracer.emit`
+   give live progress. `host_finalize` is retriable from saved plan state. Query `get_progress` for
+   live phase. Needs `temporalio` + a Temporal server. Prefer `./scripts/forgecad up`
    (ports 7234/8234 by default).
 
 2. **Trace / evidence store (the learning data)** — `trace_store.py` (SQLite) + `ingest.py` +

@@ -452,6 +452,30 @@ def main():
     sys.exit(0 if result.get("ok") else 1)
 
 
+def _run_state_path(run_label: str) -> Path:
+    """Host-only intermediate state for durable Temporal stage handoff."""
+    safe = "".join(c if (c.isalnum() or c in "-_") else "_" for c in str(run_label))[:80]
+    d = Path(__file__).parent / "exports" / safe
+    d.mkdir(parents=True, exist_ok=True)
+    return d / ".pipeline_state.json"
+
+
+def save_pipeline_state(run_label: str, state: dict) -> str:
+    path = _run_state_path(run_label)
+    payload = dict(state or {})
+    payload["run_label"] = run_label
+    payload["saved_at"] = __import__("time").time()
+    path.write_text(json.dumps(payload, default=str), encoding="utf-8")
+    return str(path)
+
+
+def load_pipeline_state(run_label: str) -> dict:
+    path = _run_state_path(run_label)
+    if not path.exists():
+        raise FileNotFoundError(f"no pipeline state at {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_label=None):
     """Run the full stateful pipeline for a prompt + already-gathered clarifier answers (+ an
     OPTIONAL user reference image). Used by the CLI and the test UI. Returns a result dict on
@@ -464,7 +488,58 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
     `run_label` (preferred over FORGECAD_RUN_LABEL env) scopes renders/exports to
     renders/<run_label>/ and exports/<run_label>/. Passing it explicitly is required for
     concurrent multi-run safety — process-global env can race between threads.
+
+    Geometry execution is gated by FORGECAD_GEOMETRY_PARALLELISM (see geometry_slot.py).
     """
+    from geometry_slot import acquire_geometry_slot
+    _rl = (
+        run_label
+        or os.environ.get("FORGECAD_RUN_LABEL")
+        or os.environ.get("FORGECAD_RUN_ID")
+        or None
+    )
+    with acquire_geometry_slot(_rl or "pipeline"):
+        return _run_pipeline_impl(
+            user_prompt, established_qa,
+            reference_image_path=reference_image_path,
+            run_label=run_label,
+        )
+
+
+def run_rlm_design(user_prompt, established_qa, reference_image_path=None, run_label=None):
+    """Temporal stage: RLM design loop only. Persists host state for host_finalize.
+
+    Returns dict with ok, state_path, log_file, checkpoint_path, title (if any).
+    Raises PipelineError on hard failure after salvage attempt.
+    """
+    from geometry_slot import acquire_geometry_slot
+    _rl = (
+        run_label
+        or os.environ.get("FORGECAD_RUN_LABEL")
+        or os.environ.get("FORGECAD_RUN_ID")
+        or None
+    )
+    with acquire_geometry_slot(_rl or "rlm"):
+        return _run_rlm_design_impl(
+            user_prompt, established_qa,
+            reference_image_path=reference_image_path,
+            run_label=run_label,
+        )
+
+
+def host_finalize(run_label: str, state: dict = None):
+    """Temporal stage: token gate + authoritative build/verify + render/export.
+
+    Idempotent given the same state. Re-acquires geometry slot (heavy OCP work).
+    """
+    from geometry_slot import acquire_geometry_slot
+    st = state or load_pipeline_state(run_label)
+    with acquire_geometry_slot(run_label or "finalize"):
+        return _host_finalize_impl(st)
+
+
+def _run_pipeline_impl(user_prompt, established_qa, reference_image_path=None, run_label=None):
+    """Full pipeline body (caller holds geometry slot)."""
     asked_file = Path(__file__).parent / ".asked_clarifications.json"
     if asked_file.exists():
         try:
@@ -720,13 +795,103 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
     if not isinstance(plan_dict, dict):
         _fail("The agent did not FINAL a plan dict.", log_file, checkpoint_path=checkpoint_path)
 
-    # ==========================================
-    # TOKEN GATE — authenticity. The plan MUST carry a verification_token that could only
-    # have come from a genuine build_verify_render PASS for THIS exact plan. This is what
-    # makes the in-loop build/verify unskippable: a tokenless or forged FINAL is discarded.
-    # Authenticate BEFORE we inject orchestrator-owned clarifications (which would change
-    # the plan); the agent FINAL'd the exact plan it verified, so the token matches here.
-    # ==========================================
+    # Persist stage state so Temporal can split RLM vs host finalize (and retry host stages).
+    state = {
+        "phase": "rlm_done",
+        "plan_dict": plan_dict,
+        "run_secret": run_secret,
+        "log_file": log_file,
+        "checkpoint_path": checkpoint_path,
+        "established_qa": established_qa,
+        "size_constraint": _size_constraint,
+        "pydantic_schema_path": flags.get("schema"),
+        "usage": result.get("usage"),
+        "render_dir": str(_rdir),
+        "export_dir": str(_edir),
+        "run_label": _safe,
+        "user_prompt": user_prompt,
+    }
+    try:
+        save_pipeline_state(_safe, state)
+    except Exception as e:
+        print(f"[state] save warning (non-fatal): {e}")
+
+    return _maybe_stop_after_rlm(state)
+
+
+def _run_rlm_design_impl(user_prompt, established_qa, reference_image_path=None, run_label=None):
+    """RLM-only stage: same prep + fast_rlm as full pipeline, then persist state and return."""
+    if not hasattr(run_pipeline, "_tls"):
+        import threading as _threading
+        run_pipeline._tls = _threading.local()
+    run_pipeline._tls.rlm_only = True
+    try:
+        return _run_pipeline_impl(
+            user_prompt, established_qa,
+            reference_image_path=reference_image_path,
+            run_label=run_label,
+        )
+    finally:
+        try:
+            run_pipeline._tls.rlm_only = False
+        except Exception:
+            pass
+
+
+def _maybe_stop_after_rlm(state):
+    """After RLM, either hand off to Temporal host_finalize or continue in-process."""
+    tls = getattr(run_pipeline, "_tls", None)
+    rlm_only = bool(getattr(tls, "rlm_only", False))
+    if rlm_only:
+        plan = state.get("plan_dict") or {}
+        return {
+            "ok": True,
+            "phase": "rlm_done",
+            "state_path": str(_run_state_path(state.get("run_label") or "unknown")),
+            "log_file": state.get("log_file"),
+            "checkpoint_path": state.get("checkpoint_path"),
+            "title": plan.get("title"),
+            "run_label": state.get("run_label"),
+            "usage": state.get("usage"),
+        }
+    return _host_finalize_impl(state)
+
+
+def _host_finalize_impl(state: dict):
+    """Token gate + authoritative build/verify + render/export. Deterministic / retriable."""
+    plan_dict = dict(state.get("plan_dict") or {})
+    run_secret = state.get("run_secret")
+    log_file = state.get("log_file")
+    checkpoint_path = state.get("checkpoint_path")
+    established_qa = state.get("established_qa") or []
+    _size_constraint = state.get("size_constraint")
+    usage = state.get("usage")
+    _safe = state.get("run_label") or "unknown"
+    render_dir = Path(state.get("render_dir") or (Path(__file__).parent / "renders" / _safe))
+    export_dir = Path(state.get("export_dir") or (Path(__file__).parent / "exports" / _safe))
+    render_dir.mkdir(parents=True, exist_ok=True)
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+    # Restore thread-local paths for salvage helpers
+    import threading as _threading
+    if not hasattr(run_pipeline, "_tls"):
+        run_pipeline._tls = _threading.local()
+    run_pipeline._tls.render_dir = render_dir
+    run_pipeline._tls.export_dir = export_dir
+    run_pipeline._tls.run_label = _safe
+
+    # Load pydantic schema if configured
+    pydantic_schema_class = None
+    schema_path_str = state.get("pydantic_schema_path")
+    if schema_path_str:
+        schema_path = Path(__file__).parent / schema_path_str
+        if schema_path.suffix == ".py" and schema_path.exists():
+            try:
+                pydantic_schema_class = load_pydantic_schema(schema_path)
+            except Exception as e:
+                print(f"[gate] schema load warning: {e}")
+
+    # TOKEN GATE
     token = plan_dict.pop(attestation.TOKEN_FIELD, None)
     if not attestation.verify_token(run_secret, plan_dict, token):
         _fail(
@@ -736,15 +901,9 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
             log_file, plan_dict=plan_dict, checkpoint_path=checkpoint_path)
     print("[INFO] Verification token authenticated — the plan was genuinely built + verified in-loop.")
 
-    # The orchestrator owns the real clarifications by construction (applied AFTER the token
-    # gate, since clarifications are non-geometric and must not affect token authentication).
     if established_qa:
         plan_dict["clarifications"] = established_qa
 
-    # ==========================================
-    # AUTHORITATIVE host gate — ONE build + verify (same battery the agent used in-loop).
-    # No repair loop: the agent already converged in-loop. If this fails, surface it honestly.
-    # ==========================================
     if pydantic_schema_class is not None:
         try:
             pydantic_schema_class(**plan_dict)
@@ -754,14 +913,14 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
                 f"{'.'.join(str(x) for x in e.get('loc', []))}: {e.get('msg','')}"
                 for e in (ve.errors() if hasattr(ve, "errors") else [{"loc": [], "msg": str(ve)}])
             )
-            _fail(f"FINAL plan failed schema validation (agent should have caught this in-loop): {msg}", log_file, plan_dict=plan_dict, checkpoint_path=checkpoint_path)
+            _fail(f"FINAL plan failed schema validation (agent should have caught this in-loop): {msg}",
+                  log_file, plan_dict=plan_dict, checkpoint_path=checkpoint_path)
 
     print("\n" + "=" * 40 + "\nPLAN ACCEPTED — AUTHORITATIVE BUILD GATE\n" + "=" * 40)
     declared_bbox = _declared_bbox(plan_dict)
     if declared_bbox:
         print(f"Declared bounding box: {declared_bbox}")
 
-    build_result = None
     try:
         build_result = kernel.build_plan(plan_dict)
     except Exception as e:
@@ -770,7 +929,8 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
     if not build_result["ok"]:
         fs = build_result.get("failed_step")
         si = next((s for s in build_result["steps"] if s.get("sequence_id") == fs), {})
-        _fail(f"Authoritative build failed at step {fs}: {si.get('error', build_result.get('error'))}", log_file, checkpoint_path=checkpoint_path)
+        _fail(f"Authoritative build failed at step {fs}: {si.get('error', build_result.get('error'))}",
+              log_file, checkpoint_path=checkpoint_path)
 
     solid = build_result["solid"]
     print(f"Build OK — {len(build_result['steps'])} step(s).")
@@ -792,9 +952,6 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
         _fail("Authoritative verify FAILED: " + (verify_report.get("localized_fix") or "see checks"),
               log_file, checkpoint_path=checkpoint_path)
 
-    # The bounding box is an OUTPUT the kernel owns: record the MEASURED extent into the plan
-    # authoritatively (the agent only ever gave a rough estimate; it never hand-computes the
-    # emergent overall size). Safe w.r.t. the token — overall_dimensions is excluded from the hash.
     _mb = verify_report.get("measured_bbox") or verify_report.get("measurements", {}).get("bbox")
     if _mb and len(_mb) == 3:
         plan_dict["overall_dimensions"] = {"width": round(_mb[0], 3),
@@ -802,16 +959,7 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
                                            "height": round(_mb[2], 3)}
         print(f"Measured bounding box (recorded): {plan_dict['overall_dimensions']}")
 
-    # ==========================================
-    # Render + export (only after PASS)
-    # ==========================================
     base = f"output_{plan_dict.get('title', 'untitled').replace(' ', '_')[:60]}"
-    # Prefer thread-local paths set at run start (concurrent-safe)
-    _tls = getattr(run_pipeline, "_tls", None)
-    render_dir = Path(getattr(_tls, "render_dir", None)
-                      or os.environ.get("FORGECAD_RENDER_DIR")
-                      or (Path(__file__).parent / "renders"))
-    render_dir.mkdir(parents=True, exist_ok=True)
     rendered = None
     try:
         rendered = render_mod.render_solid(solid, str(render_dir / f"{base}.png"))
@@ -819,10 +967,6 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
     except Exception as e:
         print(f"Render warning (non-fatal): {e}")
 
-    export_dir = Path(getattr(_tls, "export_dir", None)
-                      or os.environ.get("FORGECAD_EXPORT_DIR")
-                      or (Path(__file__).parent / "exports"))
-    export_dir.mkdir(parents=True, exist_ok=True)
     import cadquery as cq
     try:
         cq.exporters.export(solid, str(export_dir / f"{base}.stl"))
@@ -831,10 +975,6 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
     except Exception as e:
         print(f"Export warning: {e}")
 
-    # Exact ForgeCAD HANDOFF (additive, fail-open, NO engine impact): the parametric handoff JSON
-    # (forgecad.handoff.v1 — every operation/parameter/custom-code + the EXACT resolved placement
-    # from the kernel's observational build trace + the verification token) and the exact-placement
-    # CadQuery script. The STEP above remains the exact B-rep handoff.
     try:
         from cad_kernel import handoff as _handoff, cq_export as _cqx
         _trace = (_meta or {}).get("build_trace")
@@ -848,14 +988,12 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
     except Exception as e:
         print(f"Handoff warning (non-fatal): {e}")
 
-    # Persist the accepted plan (inter-run state): enables `FORGECAD_EDIT=<id|latest>` next time.
     try:
         saved = plan_store.save_plan(plan_dict, plan_dict.get("title"))
         print(f"Saved plan to store: id={saved['id']} (reuse with FORGECAD_EDIT={saved['id']} or =latest)")
     except Exception as e:
         print(f"Plan-store save warning (non-fatal): {e}")
 
-    # Host form critic on the delivered render (honest Geometry vs Form for UI/review).
     form_status = None
     form_notes = None
     form_missing = []
@@ -876,24 +1014,24 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
     except Exception as e:
         print(f"Form critic post-pass skipped: {e}")
         form_status = "unavailable"
-        auto_final_ok = True  # vision down — do not block delivery reporting
+        auto_final_ok = True
 
-    # Success: the agent FINAL'd a verified plan, so the checkpoint is no longer needed.
     try:
-        if os.path.exists(checkpoint_path):
+        if checkpoint_path and os.path.exists(checkpoint_path):
             os.unlink(checkpoint_path)
     except Exception:
         pass
+
     print("\n" + "=" * 40 + "\nPIPELINE COMPLETED SUCCESSFULLY\n" + "=" * 40)
     print(f"Title: {plan_dict.get('title', 'Untitled')}")
     print(f"Steps: {len(build_result['steps'])}  Geometry: {verify_report['verdict']}  "
           f"Form: {form_status}  Trust: {trust_tier}")
     print("Product PASS requires human review (STL + render + report) in the UI.")
-    print(f"Usage: {result.get('usage')}")
+    print(f"Usage: {usage}")
     usage_summary = None
     try:
         import billing as _billing
-        usage_summary = _billing.usage_from_rlm_result(result.get("usage"))
+        usage_summary = _billing.usage_from_rlm_result(usage)
         _note = usage_summary.get("note") or ""
         _extra = (" — " + _note) if _note else ""
         print(
@@ -902,9 +1040,8 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
         )
         try:
             from temporal_harness import tracer
-            rid = os.environ.get("FORGECAD_RUN_LABEL") or os.environ.get("FORGECAD_RUN_ID")
-            tracer.emit(rid, "usage_summary", detail=usage_summary,
-                        tool="rlm_usage")
+            rid = _safe
+            tracer.emit(rid, "usage_summary", detail=usage_summary, tool="rlm_usage")
         except Exception:
             pass
     except Exception as e:
@@ -916,9 +1053,20 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
         except Exception as e:
             print(f"trace render failed: {e}")
 
+    # Mark state finalized
+    try:
+        st2 = dict(state)
+        st2["phase"] = "finalized"
+        st2["plan_dict"] = plan_dict  # without token (already popped)
+        st2["token"] = token
+        save_pipeline_state(_safe, st2)
+    except Exception:
+        pass
+
     geom_checks = list(verify_report.get("checks") or [])
     return {
         "ok": True,
+        "phase": "finalized",
         "title": plan_dict.get("title", "Untitled"),
         "verdict": verify_report["verdict"],
         "geometry_status": "PASS" if verify_report.get("verdict") == "PASS" else "FAIL",
@@ -938,9 +1086,10 @@ def run_pipeline(user_prompt, established_qa, reference_image_path=None, run_lab
             str(export_dir / f"{base}.cq.py")
         ],
         "log_file": log_file,
-        "usage": result.get("usage"),
+        "usage": usage,
         "usage_summary": usage_summary,
         "user_id": os.environ.get("FORGECAD_USER_ID"),
+        "run_label": _safe,
     }
 
 

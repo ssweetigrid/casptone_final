@@ -1,0 +1,42 @@
+{
+  "run_key": "ui-1783769352485",
+  "prompt": "design a cup with a c shape handle",
+  "title": "Mug with Handle",
+  "geometry_status": "PASS",
+  "geometry_checks": [],
+  "fidelity_status": null,
+  "fidelity_notes": null,
+  "fidelity_missing": [],
+  "trust_tier": "needs_review",
+  "verdict": "PASS",
+  "render_paths": [
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/output_Mug_with_Handle.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-acc67896.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-343178bd.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-c9a0eb7e.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-e24df49b.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-eeaf87c5.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-680386b4.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-43e7355e.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-17ca989a.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-30afcbdb.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-f898a911.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-38cfbe54.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-71d3f1a2.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-17a43f33.png",
+    "/Users/makumar/Documents/forgecad_v5/renders/forgecad-ui-1783769352485/solid-8a625046.png"
+  ],
+  "export_paths": [
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783769352485/output_Mug_with_Handle.cq.py",
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783769352485/output_Mug_with_Handle.stl",
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783769352485/output_Mug_with_Handle.step",
+    "/Users/makumar/Documents/forgecad_v5/exports/forgecad-ui-1783769352485/output_Mug_with_Handle.handoff.json"
+  ],
+  "log_file": "/Users/makumar/Documents/forgecad_v5/logs/geometry_planning_2026-07-11T11-29-30-886Z.jsonl",
+  "review_reasons": [
+    "trust_tier=needs_review (not auto-certified)"
+  ],
+  "human_status": "pending",
+  "created_at": 1783769797.343355,
+  "updated_at": 1783769797.343355
+}
