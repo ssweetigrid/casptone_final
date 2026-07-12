@@ -134,8 +134,8 @@ def cmd_runs_clear(_: argparse.Namespace) -> int:
 
 
 def _spawn(name: str, cmd: list, env: dict, log_name: str) -> int:
-    log = open(ROOT / "logs" / log_name, "ab")
     (ROOT / "logs").mkdir(exist_ok=True)
+    log = open(ROOT / "logs" / log_name, "ab")
     p = subprocess.Popen(cmd, cwd=str(ROOT), env=env, stdout=log, stderr=log,
                          start_new_session=True)
     (PID_DIR / f"{name}.pid").write_text(str(p.pid))

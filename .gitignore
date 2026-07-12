@@ -80,11 +80,16 @@ Icon
 # Node (marketing/3D CDN tooling if ever added locally)
 node_modules/
 
-# ===== ForgeCAD runtime artifacts (regenerated every run — never commit) =====
-logs/
-sessions/
-refs/
-reviews/
+# ===== ForgeCAD runtime artifacts (regenerated every run) — keep an empty dir
+#       scaffold (.gitkeep) so a fresh clone has the directories the app writes into =====
+logs/*
+!logs/.gitkeep
+sessions/*
+!sessions/.gitkeep
+refs/*
+!refs/.gitkeep
+reviews/*
+!reviews/.gitkeep
 .forgecad/
 *.pid
 *.forgecad_ckpt.json

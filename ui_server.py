@@ -40,10 +40,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-REFS = ROOT / "refs"; REFS.mkdir(exist_ok=True)
-LOGS = ROOT / "logs"
-RENDERS = ROOT / "renders"
-EXPORTS = ROOT / "exports"
+REFS = ROOT / "refs"; REFS.mkdir(parents=True, exist_ok=True)
+LOGS = ROOT / "logs"; LOGS.mkdir(parents=True, exist_ok=True)
+RENDERS = ROOT / "renders"; RENDERS.mkdir(parents=True, exist_ok=True)
+EXPORTS = ROOT / "exports"; EXPORTS.mkdir(parents=True, exist_ok=True)
 UI_DIR = ROOT / "ui"
 STATIC = UI_DIR / "static"
 STATIC.mkdir(parents=True, exist_ok=True)
