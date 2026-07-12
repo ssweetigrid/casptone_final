@@ -29,9 +29,10 @@ Talk track: **`docs/MVP_PRESENTATION.md`**. Temporal details: **`docs/temporal.m
 ## Quick start (team — share this block)
 
 ```bash
-# 0) Prerequisites: Python 3.11+, Deno, git
+# 0) Prerequisites: Python 3.11 or 3.12 (cadquery/vtk wheels), Deno, git
 #    Deno: curl -fsSL https://deno.land/install.sh | sh
-#    Optional Temporal CLI (durable mode): brew install temporal
+#    Temporal CLI (REQUIRED to see durable runs in the Temporal Web UI): brew install temporal
+#      Linux: curl -sSf https://temporal.download/cli.sh | sh  (docs.temporal.io/cli)
 
 cd /path/to/forgecad_v5
 python3 -m venv .venv && source .venv/bin/activate
@@ -59,7 +60,13 @@ open http://127.0.0.1:8765/board     # Live — all concurrent jobs
 open http://127.0.0.1:8765/review    # Review & Approve product PASS
 open http://127.0.0.1:8765/me        # My usage (tokens / cost)
 
-# Normal demos: leave Temporal UNCHECKED (direct RLM).
+# Durable Temporal is the DEFAULT for UI runs whenever the stack is healthy: each run becomes a
+# Temporal workflow you can watch in the Temporal Web UI (http://127.0.0.1:8234) with full,
+# persisted history (also listed under Durability + Runs in the console). This needs the Temporal
+# CLI installed (brew install temporal) and `./scripts/forgecad up` (NOT `up --direct`).
+# Uncheck "Durable Temporal run" on the clarify step (or set FORGECAD_UI_TEMPORAL=0) for a quick
+# in-process direct run. If Temporal isn't up, runs auto-fall-back to direct (still saved to the
+# console history, but not shown in the Temporal Web UI).
 #
 # Concurrent Temporal runs: ONE long-lived worker hosts MANY workflows.
 # NEVER restart the worker while jobs are running (that fails sibling runs via heartbeat timeout).
@@ -474,10 +481,10 @@ These are the host-side gates that make the system trustworthy regardless of how
 
 | Tool | Why | Install |
 |------|-----|---------|
-| **Python 3.11+** | Orchestrator, kernel, UI | `python3 --version` |
+| **Python 3.11 or 3.12** | Orchestrator, kernel, UI (cadquery/vtk wheels; 3.13 may lack wheels) | `python3 --version` |
 | **Deno** | fast-rlm RLM engine | `curl -fsSL https://deno.land/install.sh \| sh` |
 | **RLM API key** | LLM + vision critic | Put in `.env` as `RLM_MODEL_API_KEY` |
-| **Temporal CLI** *(optional)* | Durable multi-stage runs | `brew install temporal` |
+| **Temporal CLI** | **Required for durable runs** (default) — see them in the Temporal Web UI | `brew install temporal` |
 | **Docker** *(optional)* | Full isolated stack | Docker Desktop / Engine |
 
 Model names live in `run.yaml` (`primary_agent` / `sub_agent`). CadQuery + MeshLib install via

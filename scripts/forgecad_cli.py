@@ -155,8 +155,17 @@ def cmd_up(args: argparse.Namespace) -> int:
         if not _port_free(tport):
             print(f"[forgecad] port {tport} busy — Temporal may already be up, or pick FORGECAD_TEMPORAL_PORT")
         elif subprocess.call(["which", "temporal"], stdout=subprocess.DEVNULL) != 0:
-            print("[forgecad] temporal CLI not found — starting UI in direct-only mode")
-            print("          install: brew install temporal")
+            print("")
+            print("  ==================================================================")
+            print("  Temporal CLI not installed  →  durable runs are DISABLED.")
+            print("  The UI will still start in DIRECT mode, but runs will NOT appear")
+            print("  in the Temporal Web UI. To enable durable Temporal runs:")
+            print("      macOS:  brew install temporal")
+            print("      Linux:  curl -sSf https://temporal.download/cli.sh | sh")
+            print("              (docs: https://docs.temporal.io/cli)")
+            print("  Then re-run:  ./scripts/forgecad up")
+            print("  ==================================================================")
+            print("")
             want_temporal = False
         else:
             _spawn("temporal",

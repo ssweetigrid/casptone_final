@@ -1858,7 +1858,9 @@ def _clarify_page(prompt: str, image_path: str, questions: list) -> bytes:
     tnote = ("" if _temporal_available() else
              " <span class='note'>(temporalio not installed — will run directly)</span>")
     # Default OFF — stale workers fail durable runs immediately (create_run not registered).
-    tchecked = ""
+    # Durable Temporal is the default when the harness is available (worker auto-starts on submit;
+    # opt out per-run by unchecking, or globally with FORGECAD_UI_TEMPORAL=0).
+    tchecked = " checked" if _temporal_available() else ""
     return _console_shell(f"""
 <div class="clarify-wrap">
   <div class="hero-kicker">Clarify</div>
@@ -1871,12 +1873,14 @@ def _clarify_page(prompt: str, image_path: str, questions: list) -> bytes:
     <input type="hidden" name="image_path" value="{html.escape(image_path or '')}">
     <input type="hidden" name="n" value="{len(questions)}">
     {qrows}
-    <details class="advanced-box">
-      <summary>Advanced: durable Temporal run</summary>
+    <details class="advanced-box" open>
+      <summary>Run mode</summary>
       <label class="inline">
+        <input type="hidden" name="use_temporal" value="0">
         <input type="checkbox" name="use_temporal" value="1"{tchecked}>
-        <span>Use Temporal (leave OFF for normal demos). Only enable if Lab Temporal is healthy
-        and the worker was restarted after code updates.{tnote}</span>
+        <span><b>Durable Temporal run</b> (default) — the run becomes a Temporal workflow you can
+        watch in the Temporal Web UI with full, persisted history. Uncheck for a quick in-process
+        direct run.{tnote}</span>
       </label>
     </details>
     <div class="studio-row" style="margin-top:18px">
@@ -3273,8 +3277,44 @@ def _temporal_page(msg: str = "") -> bytes:
 
     hint = ("<p class='note'>Starting can take a few seconds. When <b>healthy</b>, durable runs "
             "appear under <a href='/runs'>Runs</a>. Direct mode still works with Temporal off.</p>")
+
+    # Recent durable runs — every Temporal run, linked to its detail + the Temporal Web UI workflow.
+    dur_html = ""
+    try:
+        rows = REGISTRY.list_runs(limit=80) if REGISTRY is not None else []
+        durs = [r for r in rows if (r.get("mode") == "temporal") or r.get("workflow_id")]
+        ns = os.environ.get("TEMPORAL_NAMESPACE", "default")
+        ui_base = str(s.get("web_ui_url") or _temporal_ui_url()).rstrip("/")
+        items = []
+        for r in durs[:30]:
+            rid = r.get("run_id") or r.get("workflow_id") or ""
+            wid = r.get("workflow_id") or rid
+            title = r.get("title") or r.get("prompt") or rid
+            status = str(r.get("status") or "?")
+            live = status in ("running", "queued")
+            wf_link = f"{ui_base}/namespaces/{ns}/workflows/{urllib.parse.quote(str(wid))}"
+            items.append(
+                f"<tr><td><a href='/run?run={urllib.parse.quote(str(rid))}'>"
+                f"{html.escape(str(title)[:60])}</a></td>"
+                f"<td><span class='badge {'live' if live else 'on'}'>{html.escape(status)}</span></td>"
+                f"<td><code>{html.escape(str(wid))}</code></td>"
+                f"<td><a href='{html.escape(wf_link)}' target='_blank' rel='noopener'>Temporal &#8599;</a></td></tr>")
+        if items:
+            dur_html = ("<div class='section-card'><h2>Recent durable runs</h2>"
+                        "<div class='tablewrap'><table><tr><th>run</th><th>status</th>"
+                        "<th>workflow id</th><th>Web&nbsp;UI</th></tr>" + "".join(items)
+                        + "</table></div></div>")
+        else:
+            dur_html = ("<div class='section-card'><h2>Recent durable runs</h2>"
+                        "<p class='note'>No durable runs yet — start one from "
+                        "<a href='/studio'>New design</a> (durable is the default when Temporal is "
+                        "healthy) and it will appear here and in the Temporal Web UI.</p></div>")
+    except Exception as e:
+        print(f"[ui] durable runs list failed: {e}", flush=True)
+        dur_html = ""
+
     body = (f"<h1>Temporal control {_info('Multi-signal health: gRPC, Web UI, worker, ownership.')}</h1>"
-            + note + badges + f"<div style='margin:12px 0'>{toggle}</div>" + dash + hint)
+            + note + badges + f"<div style='margin:12px 0'>{toggle}</div>" + dash + hint + dur_html)
     wt = _tail(LOGS / "temporal_worker.log")
     stlog = _tail(LOGS / "temporal_server.log")
     if wt:
@@ -4437,7 +4477,15 @@ class Handler(BaseHTTPRequestHandler):
             prompt = (data.get("prompt", [""])[0]).strip()
             image_path = (data.get("image_path", [""])[0]).strip()
             n = int(data.get("n", ["0"])[0] or 0)
-            use_temporal = bool(data.get("use_temporal")) or os.environ.get("FORGECAD_UI_TEMPORAL") == "1"
+            # Durable Temporal is the DEFAULT when the stack is healthy. The clarify form posts a
+            # hidden use_temporal=0 plus a checkbox use_temporal=1, so the LAST value reflects the
+            # user's choice; with no field at all (e.g. the studio quick form) we default ON.
+            # Opt out globally with FORGECAD_UI_TEMPORAL=0. Health guards below fall back to direct.
+            _uv = data.get("use_temporal")
+            if _uv is None:
+                use_temporal = os.environ.get("FORGECAD_UI_TEMPORAL", "1") != "0"
+            else:
+                use_temporal = str(_uv[-1]).strip().lower() not in ("0", "", "false", "off", "no")
             sess = _current_user(self)
             if _auth_on() and sess is None:
                 self._send(_page(auth_pages.login_body("Log in to start a run.", "/"),
@@ -4461,6 +4509,7 @@ class Handler(BaseHTTPRequestHandler):
             # Never submit durable runs into a dual/foreign Temporal stack — ghost "running"
             # forever and empty exports. Fall back to direct (the RLM path is identical).
             # Concurrent-safe: NEVER kill the worker here (that heartbeat-timeouts sibling runs).
+            wanted_temporal = use_temporal
             if use_temporal:
                 tstat = _temporal_status()
                 if tstat.get("dual_listeners"):
@@ -4494,7 +4543,7 @@ class Handler(BaseHTTPRequestHandler):
                     # Product theater by default; lab status remains for engineering detail
                     run_link = f"/result?run={urllib.parse.quote(wid)}"
             if not started_temporal:
-                if data.get("use_temporal") or os.environ.get("FORGECAD_UI_TEMPORAL") == "1":
+                if wanted_temporal:
                     with _LOCK:
                         _RUN["mode"] = "direct (temporal unavailable — concurrent-safe fallback)"
                 rid = None
