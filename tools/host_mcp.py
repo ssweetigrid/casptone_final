@@ -50,6 +50,7 @@ _SKILLS = {
     "patterns": ROOT / "skills" / "patterns.md",
     "joints": ROOT / "skills" / "joints.md",
     "verify": ROOT / "meshlib_kb_pack" / "skills" / "meshlib_verify.md",
+    "structure_naming": ROOT / "skills" / "structure_naming.md",
 }
 
 
@@ -100,6 +101,70 @@ def ask_user(question: str) -> str:
 
 
 @mcp.tool()
+def lookup_structure_seed(prompt: str, k: int = 2) -> "ToolResult":
+    """Host Proven Structure Memory: retrieve compact topology priors for a design prompt.
+
+    Returns host-extracted structure from past ACCEPTED plans only (not LLM ontology).
+    Seed is optional hints — you MUST still validate_plan + build_verify_render + token.
+    Never paste freeform code from memory. Provenance (USED_FROM card_ids) is included.
+
+    Returns {ok, hit, seed, metrics, cards_summary}.
+    """
+    import sys as _sys
+    if str(ROOT) not in _sys.path:
+        _sys.path.insert(0, str(ROOT))
+    try:
+        import structure_store as _ss
+        r = _ss.retrieve(prompt or "", k=max(1, min(int(k or 2), 3)))
+        cards_summary = []
+        for t in r.get("cards") or []:
+            c = t.get("card") or {}
+            cards_summary.append({
+                "card_id": c.get("card_id"),
+                "title": c.get("title"),
+                "object_key": c.get("object_key"),
+                "score": t.get("score"),
+                "n_parts": len((c.get("topology") or {}).get("parts") or []),
+                "n_edges": len((c.get("topology") or {}).get("edges") or []),
+                "freeform_roles": c.get("freeform_roles"),
+            })
+        _trace_tool("lookup_structure_seed", ok=True,
+                    detail={"hit": r.get("hit"), "n": len(cards_summary)})
+        return ToolResult(**{
+            "ok": True,
+            "hit": r.get("hit"),
+            "seed": r.get("seed") or "",
+            "metrics": r.get("metrics") or {},
+            "cards_summary": cards_summary,
+        })
+    except Exception as e:
+        _trace_tool("lookup_structure_seed", ok=False, detail={"error": str(e)})
+        return ToolResult(**{"ok": False, "hit": "error", "seed": "", "error": str(e),
+                             "metrics": {}, "cards_summary": []})
+
+
+@mcp.tool()
+def lookup_fail_rules(failing_checks: list = None) -> "ToolResult":
+    """Host-aggregated fail→fix hints from past accepted structure cards (check-name keyed).
+
+    Use when build_verify_render FAILS — pass the failing check names from the report.
+    Returns compact proven fix summaries; still re-verify after applying.
+    """
+    import sys as _sys
+    if str(ROOT) not in _sys.path:
+        _sys.path.insert(0, str(ROOT))
+    try:
+        import structure_store as _ss
+        r = _ss.lookup_fail_rules(failing_checks or [])
+        _trace_tool("lookup_fail_rules", ok=True,
+                    detail={"n": len((r.get("rules") or {}))})
+        return ToolResult(**r)
+    except Exception as e:
+        _trace_tool("lookup_fail_rules", ok=False, detail={"error": str(e)})
+        return ToolResult(**{"ok": False, "rules": {}, "error": str(e)})
+
+
+@mcp.tool()
 def load_skill(topic: str) -> str:
     """Load a detailed skill on demand (keeps the base prompt small). Topics:
     'joints' (DEFAULT multi-part LAYOUT: nodes + flush/member/coaxial/point/insertion;
@@ -108,7 +173,9 @@ def load_skill(topic: str) -> str:
     'freeform' (author a `custom` step from the CadQuery KB when no primitive fits — LOCAL shape only,
                not world layout),
     'assembly' (large assemblies: sub-agents return LOCAL part defs only; root owns joints/merge),
-    'verify' (build-stage verification discipline). Returns the skill text."""
+    'verify' (build-stage verification discipline),
+    'structure_naming' (stable role names so host structure memory can learn mates across runs).
+    Returns the skill text."""
     path = _SKILLS.get(topic)
     if path is None:
         _trace_tool("load_skill", ok=False, detail={"topic": topic})

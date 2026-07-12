@@ -1,0 +1,853 @@
+{
+  "schema": "forgecad.handoff.v1",
+  "title": "Standard Adult Bicycle",
+  "assembly_kind": "assembly",
+  "units": "mm",
+  "placement_exact": true,
+  "measured_bbox": {
+    "width": 1895.0,
+    "length": 1320.0,
+    "height": 1797.944
+  },
+  "verification_token": "7f7ba0c3ecd3f28c3ce9916f990bc70f9b1b72dbc8f74ca4c613e5e3f5672592",
+  "feature_count": 26,
+  "features": [
+    {
+      "id": 1,
+      "name": "bottom_bracket",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "new",
+      "parameters": {
+        "radius": 25,
+        "height": 68
+      },
+      "placement": {
+        "rotation_deg": [
+          90.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          -300.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -25.0,
+        "xmax": 25.0,
+        "ymin": -334.0,
+        "ymax": -266.0,
+        "zmin": -25.0,
+        "zmax": 25.0
+      }
+    },
+    {
+      "id": 2,
+      "name": "seat_tube",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 15,
+        "height": 517.2926703662542
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          -15.154068,
+          0.0
+        ],
+        "translation": [
+          -203.904071,
+          0.0,
+          504.230235
+        ]
+      },
+      "bbox": {
+        "xmin": -285.9966,
+        "xmax": -121.8115,
+        "ymin": -15.0,
+        "ymax": 15.0,
+        "zmin": 250.6567,
+        "zmax": 757.8037
+      }
+    },
+    {
+      "id": 3,
+      "name": "down_tube",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 18,
+        "height": 630.5735008989499
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          58.392498,
+          0.0
+        ],
+        "translation": [
+          528.028156,
+          0.0,
+          19.653653
+        ]
+      },
+      "bbox": {
+        "xmin": 250.0778,
+        "xmax": 805.9785,
+        "ymin": -18.0,
+        "ymax": 18.0,
+        "zmin": -160.9172,
+        "zmax": 200.2245
+      }
+    },
+    {
+      "id": 4,
+      "name": "top_tube",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 15,
+        "height": 630
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          90.0,
+          0.0
+        ],
+        "translation": [
+          780.0,
+          0.0,
+          -175.0
+        ]
+      },
+      "bbox": {
+        "xmin": 465.0,
+        "xmax": 1095.0,
+        "ymin": -15.0,
+        "ymax": 15.0,
+        "zmin": -190.0,
+        "zmax": -160.0
+      }
+    },
+    {
+      "id": 5,
+      "name": "head_tube",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 20,
+        "height": 204.92422502470643
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          -14.036243,
+          0.0
+        ],
+        "translation": [
+          315.296313,
+          0.0,
+          800.367563
+        ]
+      },
+      "bbox": {
+        "xmin": 271.0428,
+        "xmax": 359.5499,
+        "ymin": -20.0,
+        "ymax": 20.0,
+        "zmin": 696.114,
+        "zmax": 904.6211
+      }
+    },
+    {
+      "id": 6,
+      "name": "chainstay_L",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 10,
+        "height": 474.53272709454046
+      },
+      "placement": {
+        "rotation_deg": [
+          5.048701,
+          -83.659808,
+          0.0
+        ],
+        "translation": [
+          -344.856818,
+          -48.523206,
+          -188.067204
+        ]
+      },
+      "bbox": {
+        "xmin": -581.1658,
+        "xmax": -108.5478,
+        "ymin": -79.3644,
+        "ymax": -17.682,
+        "zmin": -224.1065,
+        "zmax": -152.0279
+      }
+    },
+    {
+      "id": 7,
+      "name": "chainstay_R",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 10,
+        "height": 474.53272709454046
+      },
+      "placement": {
+        "rotation_deg": [
+          -5.048701,
+          -83.659808,
+          0.0
+        ],
+        "translation": [
+          -344.856818,
+          48.523206,
+          -188.067204
+        ]
+      },
+      "bbox": {
+        "xmin": -581.1658,
+        "xmax": -108.5478,
+        "ymin": 17.682,
+        "ymax": 79.3644,
+        "zmin": -224.1065,
+        "zmax": -152.0279
+      }
+    },
+    {
+      "id": 8,
+      "name": "seatstay_L",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 10,
+        "height": 557.4941860150675
+      },
+      "placement": {
+        "rotation_deg": [
+          4.267864,
+          -143.343892,
+          0.0
+        ],
+        "translation": [
+          -102.839514,
+          -61.991507,
+          -623.943978
+        ]
+      },
+      "bbox": {
+        "xmin": -276.8277,
+        "xmax": 71.1487,
+        "ymin": -92.708,
+        "ymax": -31.275,
+        "zmin": -852.9439,
+        "zmax": -394.944
+      }
+    },
+    {
+      "id": 9,
+      "name": "seatstay_R",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 10,
+        "height": 557.4941860150675
+      },
+      "placement": {
+        "rotation_deg": [
+          -4.267864,
+          -143.343892,
+          0.0
+        ],
+        "translation": [
+          -102.839514,
+          61.991507,
+          -623.943978
+        ]
+      },
+      "bbox": {
+        "xmin": -276.8277,
+        "xmax": 71.1487,
+        "ymin": 31.275,
+        "ymax": 92.708,
+        "zmin": -852.9439,
+        "zmax": -394.944
+      }
+    },
+    {
+      "id": 10,
+      "name": "rear_dropout",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 15,
+        "height": 100
+      },
+      "placement": {
+        "rotation_deg": [
+          90.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -450.0,
+          -350.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -465.0,
+        "xmax": -435.0,
+        "ymin": -400.0,
+        "ymax": -300.0,
+        "zmin": -15.0,
+        "zmax": 15.0
+      }
+    },
+    {
+      "id": 11,
+      "name": "fork_leg_L",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 12,
+        "height": 304.42925306655786
+      },
+      "placement": {
+        "rotation_deg": [
+          8.084449,
+          163.495639,
+          0.0
+        ],
+        "translation": [
+          -401.312449,
+          -88.008005,
+          -616.788383
+        ]
+      },
+      "bbox": {
+        "xmin": -455.6407,
+        "xmax": -346.9842,
+        "ymin": -121.2951,
+        "ymax": -54.7209,
+        "zmin": -765.0546,
+        "zmax": -468.5221
+      }
+    },
+    {
+      "id": 12,
+      "name": "fork_leg_R",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 12,
+        "height": 304.42925306655786
+      },
+      "placement": {
+        "rotation_deg": [
+          -8.084449,
+          163.495639,
+          0.0
+        ],
+        "translation": [
+          -401.312449,
+          88.008005,
+          -616.788383
+        ]
+      },
+      "bbox": {
+        "xmin": -455.6407,
+        "xmax": -346.9842,
+        "ymin": 54.7209,
+        "ymax": 121.2951,
+        "zmin": -765.0546,
+        "zmax": -468.5221
+      }
+    },
+    {
+      "id": 13,
+      "name": "front_dropout",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 15,
+        "height": 100
+      },
+      "placement": {
+        "rotation_deg": [
+          90.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          600.0,
+          -350.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": 585.0,
+        "xmax": 615.0,
+        "ymin": -400.0,
+        "ymax": -300.0,
+        "zmin": -15.0,
+        "zmax": 15.0
+      }
+    },
+    {
+      "id": 14,
+      "name": "rear_tire",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "torus",
+      "operation": "join",
+      "parameters": {
+        "ring_radius": 330,
+        "tube_radius": 20
+      },
+      "placement": {
+        "rotation_deg": [
+          90.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -450.0,
+          -350.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -800.0,
+        "xmax": -100.0,
+        "ymin": -370.0,
+        "ymax": -330.0,
+        "zmin": -350.0,
+        "zmax": 350.0
+      }
+    },
+    {
+      "id": 15,
+      "name": "rear_spokes",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 330,
+        "height": 5
+      },
+      "placement": {
+        "rotation_deg": [
+          90.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -450.0,
+          -350.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -780.0,
+        "xmax": -120.0,
+        "ymin": -352.5,
+        "ymax": -347.5,
+        "zmin": -330.0,
+        "zmax": 330.0
+      }
+    },
+    {
+      "id": 16,
+      "name": "front_tire",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "torus",
+      "operation": "join",
+      "parameters": {
+        "ring_radius": 330,
+        "tube_radius": 20
+      },
+      "placement": {
+        "rotation_deg": [
+          90.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          600.0,
+          -350.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": 250.0,
+        "xmax": 950.0,
+        "ymin": -370.0,
+        "ymax": -330.0,
+        "zmin": -350.0,
+        "zmax": 350.0
+      }
+    },
+    {
+      "id": 17,
+      "name": "front_spokes",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 330,
+        "height": 5
+      },
+      "placement": {
+        "rotation_deg": [
+          90.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          600.0,
+          -350.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": 270.0,
+        "xmax": 930.0,
+        "ymin": -352.5,
+        "ymax": -347.5,
+        "zmin": -330.0,
+        "zmax": 330.0
+      }
+    },
+    {
+      "id": 18,
+      "name": "seat_post",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 12,
+        "height": 172.97058540778355
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          -11.309932,
+          0.0
+        ],
+        "translation": [
+          -309.863494,
+          0.0,
+          809.959638
+        ]
+      },
+      "bbox": {
+        "xmin": -338.5916,
+        "xmax": -281.1354,
+        "ymin": -12.0,
+        "ymax": 12.0,
+        "zmin": 722.8004,
+        "zmax": 897.1188
+      }
+    },
+    {
+      "id": 19,
+      "name": "saddle",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "join",
+      "parameters": {
+        "length": 250,
+        "width": 150,
+        "height": 30
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -160.0,
+          0.0,
+          930.0
+        ]
+      },
+      "bbox": {
+        "xmin": -285.0,
+        "xmax": -35.0,
+        "ymin": -75.0,
+        "ymax": 75.0,
+        "zmin": 915.0,
+        "zmax": 945.0
+      }
+    },
+    {
+      "id": 20,
+      "name": "stem",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 15,
+        "height": 124.4030650891055
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          16.699244,
+          0.0
+        ],
+        "translation": [
+          712.622756,
+          0.0,
+          652.758613
+        ]
+      },
+      "bbox": {
+        "xmin": 680.3819,
+        "xmax": 744.8636,
+        "ymin": -15.0,
+        "ymax": 15.0,
+        "zmin": 588.8701,
+        "zmax": 716.6471
+      }
+    },
+    {
+      "id": 21,
+      "name": "handlebar_bar",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 12,
+        "height": 600
+      },
+      "placement": {
+        "rotation_deg": [
+          90.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          510.0,
+          -880.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": 498.0,
+        "xmax": 522.0,
+        "ymin": -1180.0,
+        "ymax": -580.0,
+        "zmin": -12.0,
+        "zmax": 12.0
+      }
+    },
+    {
+      "id": 22,
+      "name": "chainring",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 80,
+        "height": 10
+      },
+      "placement": {
+        "rotation_deg": [
+          90.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          -300.0,
+          30.0
+        ]
+      },
+      "bbox": {
+        "xmin": -80.0,
+        "xmax": 80.0,
+        "ymin": -305.0,
+        "ymax": -295.0,
+        "zmin": -50.0,
+        "zmax": 110.0
+      }
+    },
+    {
+      "id": 23,
+      "name": "crank_L",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "join",
+      "parameters": {
+        "length": 20,
+        "width": 10,
+        "height": 170
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          -40.0,
+          215.0
+        ]
+      },
+      "bbox": {
+        "xmin": -10.0,
+        "xmax": 10.0,
+        "ymin": -45.0,
+        "ymax": -35.0,
+        "zmin": 130.0,
+        "zmax": 300.0
+      }
+    },
+    {
+      "id": 24,
+      "name": "crank_R",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "join",
+      "parameters": {
+        "length": 20,
+        "width": 10,
+        "height": 170
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          40.0,
+          385.0
+        ]
+      },
+      "bbox": {
+        "xmin": -10.0,
+        "xmax": 10.0,
+        "ymin": 35.0,
+        "ymax": 45.0,
+        "zmin": 300.0,
+        "zmax": 470.0
+      }
+    },
+    {
+      "id": 25,
+      "name": "pedal_L",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "join",
+      "parameters": {
+        "length": 80,
+        "width": 100,
+        "height": 20
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          -90.0,
+          130.0
+        ]
+      },
+      "bbox": {
+        "xmin": -40.0,
+        "xmax": 40.0,
+        "ymin": -140.0,
+        "ymax": -40.0,
+        "zmin": 120.0,
+        "zmax": 140.0
+      }
+    },
+    {
+      "id": 26,
+      "name": "pedal_R",
+      "part": "bicycle",
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "join",
+      "parameters": {
+        "length": 80,
+        "width": 100,
+        "height": 20
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          90.0,
+          470.0
+        ]
+      },
+      "bbox": {
+        "xmin": -40.0,
+        "xmax": 40.0,
+        "ymin": 40.0,
+        "ymax": 140.0,
+        "zmin": 460.0,
+        "zmax": 480.0
+      }
+    }
+  ]
+}

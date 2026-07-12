@@ -44,7 +44,11 @@ def save(package: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def decide(run_key: str, decision: str, notes: str = "") -> Dict[str, Any]:
-    """decision: approve | reject"""
+    """decision: approve | reject
+
+    On approve: promote structure card (freeform OK) so memory ranks human-proven designs higher.
+    On reject: exclude matching card from retrieval. Fail-open if structure_store unavailable.
+    """
     pkg = load(run_key) or {"run_key": run_key}
     d = (decision or "").strip().lower()
     if d not in ("approve", "reject", "approved", "rejected"):
@@ -52,7 +56,31 @@ def decide(run_key: str, decision: str, notes: str = "") -> Dict[str, Any]:
     pkg["human_status"] = "approved" if d.startswith("approve") else "rejected"
     pkg["human_notes"] = notes or ""
     pkg["decided_at"] = time.time()
-    return save(pkg)
+    saved = save(pkg)
+
+    # Structure memory promote / exclude (host-only; never breaks review)
+    try:
+        import structure_store as _ss
+        title = pkg.get("title") or pkg.get("plan_title")
+        plan = pkg.get("plan") if isinstance(pkg.get("plan"), dict) else None
+        card_id = pkg.get("structure_card_id") or (pkg.get("structure_metrics") or {}).get("card_id")
+        if pkg["human_status"] == "approved":
+            r = _ss.promote_card(
+                card_id,
+                plan=plan,
+                plan_ref=pkg.get("plan_ref") or pkg.get("session_path"),
+                source_run=run_key,
+                prompt=pkg.get("prompt"),
+                title=title,
+            )
+            saved["structure_memory"] = r
+        else:
+            r = _ss.exclude_card(card_id, title=title, reason=notes or "human_reject")
+            saved["structure_memory"] = r
+    except Exception as e:
+        saved["structure_memory"] = {"ok": False, "error": str(e)}
+
+    return saved
 
 
 def product_label(pkg: Optional[Dict[str, Any]]) -> Dict[str, str]:

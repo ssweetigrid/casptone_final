@@ -1,0 +1,45 @@
+{
+  "schema": "forgecad.handoff.v1",
+  "title": "Mug with Handle",
+  "assembly_kind": "single_solid",
+  "units": "mm",
+  "placement_exact": true,
+  "measured_bbox": {
+    "width": 108.972,
+    "length": 79.975,
+    "height": 100.0
+  },
+  "verification_token": "d4169e6abc5c216421142981c04135eb97302f236fc351686f40cddf159a2589",
+  "feature_count": 1,
+  "features": [
+    {
+      "id": 1,
+      "name": "mug_body",
+      "part": null,
+      "kind": "custom",
+      "primitive_type": "custom",
+      "operation": "new",
+      "cadquery_code": "import cadquery as cq\nbody = cq.Workplane('XY').circle(40).extrude(100).edges(\"<Z\").fillet(15).faces(\">Z\").shell(-3)\n\npath = cq.Workplane(\"XZ\").moveTo(38, 90).threePointArc((65, 60), (38, 30))\nhandle = cq.Workplane(\"YZ\").workplane(offset=38).center(0, 90).ellipse(8, 4).sweep(path)\n\nresult = body.union(handle)\n",
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -40.0,
+        "xmax": 68.9805,
+        "ymin": -40.0,
+        "ymax": 40.0,
+        "zmin": 0.0,
+        "zmax": 100.0
+      }
+    }
+  ]
+}

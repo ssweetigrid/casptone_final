@@ -1,0 +1,16 @@
+{
+  "accepted_rate": 0.0,
+  "accepted": 0,
+  "besteffort": 0,
+  "failed": 0,
+  "avg_build_iterations": 2.7,
+  "total_tokens": 24325609,
+  "runs_with_steptrace": 29,
+  "total_steps": 928,
+  "avg_steps_per_run": 32.0,
+  "avg_prompt_tokens_per_step": 26770.6,
+  "avg_tokens_per_run": 838814.1,
+  "kb_searches": 56,
+  "kb_empty": 11,
+  "kb_zero_result_rate": 0.196
+}

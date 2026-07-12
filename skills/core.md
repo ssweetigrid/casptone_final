@@ -73,7 +73,10 @@ MCP on `host_tools` (await; PARSE):
 - `validate_plan(plan=...)` — schema gate. Returns {valid, errors, valid_primitive_types}.
 - `validate_joints` / `compile_joints` / `compile_member` — **multi-part LAYOUT** (host poses).
   Prefer these over absolute Euler tubes. Full recipe: `load_skill("joints")`.
-- `load_skill(topic=...)` — topics: **joints**, patterns, freeform, assembly, verify.
+- `load_skill(topic=...)` — topics: **joints**, patterns, freeform, assembly, verify, structure_naming.
+- `lookup_structure_seed` / `lookup_fail_rules` — host Proven Structure Memory (optional topology
+  priors + fail→fix from past ACCEPTED plans). Seed is NOT a finished design; still verify+token.
+  Freeform: never paste prior code_sketch. Keep USED_FROM provenance in assumptions.
 - `cadquery_browse / cadquery_search / cadquery_doc / cadquery_example` — CadQuery KB (local freeform shape, not world layout).
 - `merge_subplans` — stitch child plans (bookkeeping only; root still owns layout).
 

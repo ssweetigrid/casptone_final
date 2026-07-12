@@ -1,0 +1,132 @@
+{
+  "schema": "forgecad.handoff.v1",
+  "title": "Flange with Lofted Transition and Neck",
+  "assembly_kind": "single_solid",
+  "units": "mm",
+  "placement_exact": true,
+  "measured_bbox": {
+    "width": 70.0,
+    "length": 50.0,
+    "height": 62.8
+  },
+  "verification_token": "3dc1d3a48d5d4209f479b8e68c3cab651ddac42f09872a9fe624f27b5990d976",
+  "feature_count": 3,
+  "features": [
+    {
+      "id": 1,
+      "name": "Base Flange",
+      "part": null,
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "new",
+      "parameters": {
+        "length": 70,
+        "width": 50,
+        "height": 3
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          1.5
+        ]
+      },
+      "bbox": {
+        "xmin": -35.0,
+        "xmax": 35.0,
+        "ymin": -25.0,
+        "ymax": 25.0,
+        "zmin": 0.0,
+        "zmax": 3.0
+      }
+    },
+    {
+      "id": 2,
+      "name": "Transition Body",
+      "part": null,
+      "kind": "custom",
+      "primitive_type": "custom",
+      "operation": "join",
+      "cadquery_code": "result = cq.Workplane('XY').rect(60, 40).workplane(offset=50).circle(15).loft(combine=True)",
+      "attach": {
+        "to": 1,
+        "at": "top",
+        "my_anchor": "bottom",
+        "gap": 0,
+        "offset": [
+          0,
+          0,
+          0
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          2.9
+        ]
+      },
+      "bbox": {
+        "xmin": -30.0,
+        "xmax": 30.0,
+        "ymin": -20.0,
+        "ymax": 20.0,
+        "zmin": 2.9,
+        "zmax": 52.9
+      }
+    },
+    {
+      "id": 3,
+      "name": "Cylindrical Neck",
+      "part": null,
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 15,
+        "height": 10
+      },
+      "attach": {
+        "to": 2,
+        "at": "top",
+        "my_anchor": "bottom",
+        "gap": 0,
+        "offset": [
+          0,
+          0,
+          0
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          57.8
+        ]
+      },
+      "bbox": {
+        "xmin": -15.0,
+        "xmax": 15.0,
+        "ymin": -15.0,
+        "ymax": 15.0,
+        "zmin": 52.8,
+        "zmax": 62.8
+      }
+    }
+  ]
+}

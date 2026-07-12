@@ -1,0 +1,78 @@
+{
+  "schema": "forgecad.handoff.v1",
+  "title": "Ring Gear",
+  "assembly_kind": "single_solid",
+  "units": "mm",
+  "placement_exact": true,
+  "measured_bbox": {
+    "width": 150.0,
+    "length": 149.953,
+    "height": 25.0
+  },
+  "verification_token": "b1d0001f1820da9df93ae0f3c0a87490b5bf578da266df2db45394e92d62233a",
+  "feature_count": 2,
+  "features": [
+    {
+      "id": 1,
+      "name": "ring_body",
+      "part": null,
+      "kind": "primitive",
+      "primitive_type": "hollow_cylinder",
+      "operation": "new",
+      "parameters": {
+        "outer_radius": 75,
+        "inner_radius": 60,
+        "height": 25
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -75.0,
+        "xmax": 75.0,
+        "ymin": -75.0,
+        "ymax": 75.0,
+        "zmin": 0.0,
+        "zmax": 25.0
+      }
+    },
+    {
+      "id": 2,
+      "name": "tooth_cut",
+      "part": null,
+      "kind": "custom",
+      "primitive_type": "custom",
+      "operation": "cut",
+      "cadquery_code": "import cadquery as cq\npts = [(-1.5, 59.0), (-0.5, 66.0), (0.5, 66.0), (1.5, 59.0)]\nresult = cq.Workplane('XY').polarArray(0, 0, 360, 100).polyline(pts).close().extrude(27.0)",
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -1.5,
+        "xmax": 1.5,
+        "ymin": 59.0,
+        "ymax": 66.0,
+        "zmin": 0.0,
+        "zmax": 27.0
+      }
+    }
+  ]
+}

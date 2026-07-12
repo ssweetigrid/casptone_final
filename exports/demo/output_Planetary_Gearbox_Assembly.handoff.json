@@ -1,0 +1,627 @@
+{
+  "schema": "forgecad.handoff.v1",
+  "title": "Planetary Gearbox Assembly",
+  "assembly_kind": "assembly",
+  "units": "mm",
+  "placement_exact": true,
+  "measured_bbox": {
+    "width": 300.0,
+    "length": 299.907,
+    "height": 75.0
+  },
+  "verification_token": "4f80494783c153bebd637a1a2aede8d6c6f02e3dcaeb3a1f166d474a41f45975",
+  "feature_count": 17,
+  "features": [
+    {
+      "id": 1,
+      "name": "Sun_Gear_Blank",
+      "part": "Sun_Gear",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "new",
+      "parameters": {
+        "radius": 40,
+        "height": 50
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -40.0,
+        "xmax": 40.0,
+        "ymin": -40.0,
+        "ymax": 40.0,
+        "zmin": -25.0,
+        "zmax": 25.0
+      }
+    },
+    {
+      "id": 2,
+      "name": "Sun_Gear_Bore",
+      "part": "Sun_Gear",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "cut",
+      "parameters": {
+        "radius": 10,
+        "height": 50
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -10.0,
+        "xmax": 10.0,
+        "ymin": -10.0,
+        "ymax": 10.0,
+        "zmin": -25.0,
+        "zmax": 25.0
+      }
+    },
+    {
+      "id": 3,
+      "name": "Sun_Gear_Tooth_Cut",
+      "part": "Sun_Gear",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "cut",
+      "parameters": {
+        "radius": 4,
+        "height": 50
+      },
+      "pattern": {
+        "kind": "radial",
+        "count": 20,
+        "axis": "z",
+        "center": [
+          0,
+          0,
+          0
+        ],
+        "sweep_deg": 360
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          40.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": 36.0,
+        "xmax": 44.0,
+        "ymin": -4.0,
+        "ymax": 4.0,
+        "zmin": -25.0,
+        "zmax": 25.0
+      }
+    },
+    {
+      "id": 4,
+      "name": "Ring_Gear_Blank",
+      "part": "Ring_Gear",
+      "kind": "primitive",
+      "primitive_type": "hollow_cylinder",
+      "operation": "new",
+      "parameters": {
+        "outer_radius": 150,
+        "inner_radius": 120,
+        "height": 50
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -150.0,
+        "xmax": 150.0,
+        "ymin": -150.0,
+        "ymax": 150.0,
+        "zmin": 0.0,
+        "zmax": 50.0
+      }
+    },
+    {
+      "id": 5,
+      "name": "Ring_Gear_Tooth_Cut",
+      "part": "Ring_Gear",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "cut",
+      "parameters": {
+        "radius": 4,
+        "height": 50
+      },
+      "pattern": {
+        "kind": "radial",
+        "count": 60,
+        "axis": "z",
+        "center": [
+          0,
+          0,
+          0
+        ],
+        "sweep_deg": 360
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          120.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": 116.0,
+        "xmax": 124.0,
+        "ymin": -4.0,
+        "ymax": 4.0,
+        "zmin": -25.0,
+        "zmax": 25.0
+      }
+    },
+    {
+      "id": 6,
+      "name": "Planet_Gear_1_Blank",
+      "part": "Planet_Gear_1",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "new",
+      "parameters": {
+        "radius": 40,
+        "height": 45
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          80.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": 40.0,
+        "xmax": 120.0,
+        "ymin": -40.0,
+        "ymax": 40.0,
+        "zmin": -22.5,
+        "zmax": 22.5
+      }
+    },
+    {
+      "id": 7,
+      "name": "Planet_Gear_1_Bore",
+      "part": "Planet_Gear_1",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "cut",
+      "parameters": {
+        "radius": 10,
+        "height": 45
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          80.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": 70.0,
+        "xmax": 90.0,
+        "ymin": -10.0,
+        "ymax": 10.0,
+        "zmin": -22.5,
+        "zmax": 22.5
+      }
+    },
+    {
+      "id": 8,
+      "name": "Planet_Gear_1_Tooth_Cut",
+      "part": "Planet_Gear_1",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "cut",
+      "parameters": {
+        "radius": 4,
+        "height": 45
+      },
+      "pattern": {
+        "kind": "radial",
+        "count": 20,
+        "axis": "z",
+        "center": [
+          80,
+          0,
+          0
+        ],
+        "sweep_deg": 360
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          120.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": 116.0,
+        "xmax": 124.0,
+        "ymin": -4.0,
+        "ymax": 4.0,
+        "zmin": -22.5,
+        "zmax": 22.5
+      }
+    },
+    {
+      "id": 9,
+      "name": "Planet_Gear_2_Blank",
+      "part": "Planet_Gear_2",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "new",
+      "parameters": {
+        "radius": 40,
+        "height": 45
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -40.0,
+          69.282,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -80.0,
+        "xmax": 0.0,
+        "ymin": 29.282,
+        "ymax": 109.282,
+        "zmin": -22.5,
+        "zmax": 22.5
+      }
+    },
+    {
+      "id": 10,
+      "name": "Planet_Gear_2_Bore",
+      "part": "Planet_Gear_2",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "cut",
+      "parameters": {
+        "radius": 10,
+        "height": 45
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -40.0,
+          69.282,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -50.0,
+        "xmax": -30.0,
+        "ymin": 59.282,
+        "ymax": 79.282,
+        "zmin": -22.5,
+        "zmax": 22.5
+      }
+    },
+    {
+      "id": 11,
+      "name": "Planet_Gear_2_Tooth_Cut",
+      "part": "Planet_Gear_2",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "cut",
+      "parameters": {
+        "radius": 4,
+        "height": 45
+      },
+      "pattern": {
+        "kind": "radial",
+        "count": 20,
+        "axis": "z",
+        "center": [
+          -40,
+          69.282,
+          0
+        ],
+        "sweep_deg": 360
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          69.282,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -4.0,
+        "xmax": 4.0,
+        "ymin": 65.282,
+        "ymax": 73.282,
+        "zmin": -22.5,
+        "zmax": 22.5
+      }
+    },
+    {
+      "id": 12,
+      "name": "Planet_Gear_3_Blank",
+      "part": "Planet_Gear_3",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "new",
+      "parameters": {
+        "radius": 40,
+        "height": 45
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -40.0,
+          -69.282,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -80.0,
+        "xmax": 0.0,
+        "ymin": -109.282,
+        "ymax": -29.282,
+        "zmin": -22.5,
+        "zmax": 22.5
+      }
+    },
+    {
+      "id": 13,
+      "name": "Planet_Gear_3_Bore",
+      "part": "Planet_Gear_3",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "cut",
+      "parameters": {
+        "radius": 10,
+        "height": 45
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -40.0,
+          -69.282,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -50.0,
+        "xmax": -30.0,
+        "ymin": -79.282,
+        "ymax": -59.282,
+        "zmin": -22.5,
+        "zmax": 22.5
+      }
+    },
+    {
+      "id": 14,
+      "name": "Planet_Gear_3_Tooth_Cut",
+      "part": "Planet_Gear_3",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "cut",
+      "parameters": {
+        "radius": 4,
+        "height": 45
+      },
+      "pattern": {
+        "kind": "radial",
+        "count": 20,
+        "axis": "z",
+        "center": [
+          -40,
+          -69.282,
+          0
+        ],
+        "sweep_deg": 360
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          -69.282,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -4.0,
+        "xmax": 4.0,
+        "ymin": -73.282,
+        "ymax": -65.282,
+        "zmin": -22.5,
+        "zmax": 22.5
+      }
+    },
+    {
+      "id": 15,
+      "name": "Carrier_Plate_Blank",
+      "part": "Carrier_Plate",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "new",
+      "parameters": {
+        "radius": 100,
+        "height": 20
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          35.0
+        ]
+      },
+      "bbox": {
+        "xmin": -100.0,
+        "xmax": 100.0,
+        "ymin": -100.0,
+        "ymax": 100.0,
+        "zmin": 25.0,
+        "zmax": 45.0
+      }
+    },
+    {
+      "id": 16,
+      "name": "Carrier_Plate_Center_Bore",
+      "part": "Carrier_Plate",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "cut",
+      "parameters": {
+        "radius": 15,
+        "height": 20
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          35.0
+        ]
+      },
+      "bbox": {
+        "xmin": -15.0,
+        "xmax": 15.0,
+        "ymin": -15.0,
+        "ymax": 15.0,
+        "zmin": 25.0,
+        "zmax": 45.0
+      }
+    },
+    {
+      "id": 17,
+      "name": "Carrier_Plate_Axle_Bores",
+      "part": "Carrier_Plate",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "cut",
+      "parameters": {
+        "radius": 10,
+        "height": 20
+      },
+      "pattern": {
+        "kind": "radial",
+        "count": 3,
+        "axis": "z",
+        "center": [
+          0,
+          0,
+          35
+        ],
+        "sweep_deg": 360
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          80.0,
+          0.0,
+          35.0
+        ]
+      },
+      "bbox": {
+        "xmin": 70.0,
+        "xmax": 90.0,
+        "ymin": -10.0,
+        "ymax": 10.0,
+        "zmin": 25.0,
+        "zmax": 45.0
+      }
+    }
+  ]
+}

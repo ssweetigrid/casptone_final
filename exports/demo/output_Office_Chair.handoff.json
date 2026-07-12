@@ -1,0 +1,559 @@
+{
+  "schema": "forgecad.handoff.v1",
+  "title": "Office Chair",
+  "assembly_kind": "assembly",
+  "units": "mm",
+  "placement_exact": true,
+  "measured_bbox": {
+    "width": 667.371,
+    "length": 669.757,
+    "height": 1439.729
+  },
+  "verification_token": "57b30252b27ba5c1ee834e48cfa77ec1fcf67cdb00f6578a51f14b665190aa95",
+  "feature_count": 13,
+  "features": [
+    {
+      "id": 1,
+      "name": "Base Hub",
+      "part": "base",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "new",
+      "parameters": {
+        "radius": 40,
+        "height": 60
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          50.0
+        ]
+      },
+      "bbox": {
+        "xmin": -40.0,
+        "xmax": 40.0,
+        "ymin": -40.0,
+        "ymax": 40.0,
+        "zmin": 20.0,
+        "zmax": 80.0
+      }
+    },
+    {
+      "id": 2,
+      "name": "Base Leg",
+      "part": "base",
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "join",
+      "parameters": {
+        "length": 40,
+        "width": 280,
+        "height": 40
+      },
+      "pattern": {
+        "kind": "radial",
+        "count": 5,
+        "axis": "z",
+        "center": [
+          0,
+          0,
+          50
+        ],
+        "sweep_deg": 360
+      },
+      "attach": {
+        "to": "Base Hub",
+        "at": "front",
+        "my_anchor": "back",
+        "offset": [
+          0,
+          -10,
+          0
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -0.0,
+          -179.9,
+          50.0
+        ]
+      },
+      "bbox": {
+        "xmin": -20.0,
+        "xmax": 20.0,
+        "ymin": -319.9,
+        "ymax": -39.9,
+        "zmin": 30.0,
+        "zmax": 70.0
+      }
+    },
+    {
+      "id": 3,
+      "name": "Caster",
+      "part": "base",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "join",
+      "parameters": {
+        "radius": 20,
+        "height": 20
+      },
+      "pattern": {
+        "kind": "radial",
+        "count": 5,
+        "axis": "z",
+        "center": [
+          0,
+          0,
+          50
+        ],
+        "sweep_deg": 360
+      },
+      "attach": {
+        "to": "Base Leg",
+        "at": "bottom|front",
+        "my_anchor": "top",
+        "offset": [
+          0,
+          -20,
+          0
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          -329.829289,
+          30.070711
+        ]
+      },
+      "bbox": {
+        "xmin": -20.0,
+        "xmax": 20.0,
+        "ymin": -349.8293,
+        "ymax": -309.8293,
+        "zmin": 20.0707,
+        "zmax": 40.0707
+      }
+    },
+    {
+      "id": 4,
+      "name": "Central Column",
+      "part": "column",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "new",
+      "parameters": {
+        "radius": 25,
+        "height": 350
+      },
+      "attach": {
+        "to": "Base Hub",
+        "at": "top",
+        "my_anchor": "bottom"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          255.0
+        ]
+      },
+      "bbox": {
+        "xmin": -25.0078,
+        "xmax": 25.0078,
+        "ymin": -25.0,
+        "ymax": 25.0,
+        "zmin": 79.9922,
+        "zmax": 430.0078
+      }
+    },
+    {
+      "id": 5,
+      "name": "Seat Mechanism",
+      "part": "seat",
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "new",
+      "parameters": {
+        "length": 150,
+        "width": 150,
+        "height": 50
+      },
+      "attach": {
+        "to": "Central Column",
+        "at": "top",
+        "my_anchor": "bottom"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          455.0
+        ]
+      },
+      "bbox": {
+        "xmin": -75.0,
+        "xmax": 75.0,
+        "ymin": -75.0,
+        "ymax": 75.0,
+        "zmin": 430.0,
+        "zmax": 480.0
+      }
+    },
+    {
+      "id": 6,
+      "name": "Seat Cushion",
+      "part": "seat",
+      "kind": "primitive",
+      "primitive_type": "filleted_box",
+      "operation": "join",
+      "parameters": {
+        "length": 500,
+        "width": 500,
+        "height": 60,
+        "fillet_val": 10
+      },
+      "attach": {
+        "to": "Seat Mechanism",
+        "at": "top",
+        "my_anchor": "bottom"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -0.0,
+          -0.0,
+          509.9
+        ]
+      },
+      "bbox": {
+        "xmin": -250.0101,
+        "xmax": 250.0101,
+        "ymin": -250.0101,
+        "ymax": 250.0101,
+        "zmin": 479.8899,
+        "zmax": 539.9101
+      }
+    },
+    {
+      "id": 7,
+      "name": "Backrest Spine",
+      "part": "backrest",
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "new",
+      "parameters": {
+        "length": 80,
+        "width": 40,
+        "height": 250
+      },
+      "attach": {
+        "to": "Seat Cushion",
+        "at": "back",
+        "my_anchor": "bottom|front"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          270.0,
+          634.9
+        ]
+      },
+      "bbox": {
+        "xmin": -40.0,
+        "xmax": 40.0,
+        "ymin": 250.0,
+        "ymax": 290.0,
+        "zmin": 509.9,
+        "zmax": 759.9
+      }
+    },
+    {
+      "id": 8,
+      "name": "Backrest Frame",
+      "part": "backrest",
+      "kind": "primitive",
+      "primitive_type": "filleted_box",
+      "operation": "join",
+      "parameters": {
+        "length": 450,
+        "width": 20,
+        "height": 550,
+        "fillet_val": 5
+      },
+      "attach": {
+        "to": "Backrest Spine",
+        "at": "top|back",
+        "my_anchor": "bottom|front"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          299.929289,
+          1034.829289
+        ]
+      },
+      "bbox": {
+        "xmin": -225.005,
+        "xmax": 225.005,
+        "ymin": 289.9242,
+        "ymax": 309.9343,
+        "zmin": 759.8242,
+        "zmax": 1309.8343
+      }
+    },
+    {
+      "id": 9,
+      "name": "Armrest Post Left",
+      "part": "armrest_left",
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "new",
+      "parameters": {
+        "length": 30,
+        "width": 30,
+        "height": 200
+      },
+      "attach": {
+        "to": "Seat Cushion",
+        "at": "left",
+        "my_anchor": "right",
+        "offset": [
+          0,
+          0,
+          50
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -265.0,
+          -0.0,
+          559.9
+        ]
+      },
+      "bbox": {
+        "xmin": -280.0,
+        "xmax": -250.0,
+        "ymin": -15.0,
+        "ymax": 15.0,
+        "zmin": 459.9,
+        "zmax": 659.9
+      }
+    },
+    {
+      "id": 10,
+      "name": "Armrest Pad Left",
+      "part": "armrest_left",
+      "kind": "primitive",
+      "primitive_type": "filleted_box",
+      "operation": "join",
+      "parameters": {
+        "length": 50,
+        "width": 250,
+        "height": 30,
+        "fillet_val": 5
+      },
+      "attach": {
+        "to": "Armrest Post Left",
+        "at": "top",
+        "my_anchor": "bottom",
+        "offset": [
+          -15,
+          0,
+          0
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -280.0,
+          0.0,
+          674.8
+        ]
+      },
+      "bbox": {
+        "xmin": -305.005,
+        "xmax": -254.995,
+        "ymin": -125.005,
+        "ymax": 125.005,
+        "zmin": 659.795,
+        "zmax": 689.805
+      }
+    },
+    {
+      "id": 11,
+      "name": "Armrest Post Right",
+      "part": "armrest_right",
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "new",
+      "parameters": {
+        "length": 30,
+        "width": 30,
+        "height": 200
+      },
+      "attach": {
+        "to": "Seat Cushion",
+        "at": "right",
+        "my_anchor": "left",
+        "offset": [
+          0,
+          0,
+          50
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          265.0,
+          -0.0,
+          559.9
+        ]
+      },
+      "bbox": {
+        "xmin": 250.0,
+        "xmax": 280.0,
+        "ymin": -15.0,
+        "ymax": 15.0,
+        "zmin": 459.9,
+        "zmax": 659.9
+      }
+    },
+    {
+      "id": 12,
+      "name": "Armrest Pad Right",
+      "part": "armrest_right",
+      "kind": "primitive",
+      "primitive_type": "filleted_box",
+      "operation": "join",
+      "parameters": {
+        "length": 50,
+        "width": 250,
+        "height": 30,
+        "fillet_val": 5
+      },
+      "attach": {
+        "to": "Armrest Post Right",
+        "at": "top",
+        "my_anchor": "bottom",
+        "offset": [
+          15,
+          0,
+          0
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          280.0,
+          0.0,
+          674.8
+        ]
+      },
+      "bbox": {
+        "xmin": 254.995,
+        "xmax": 305.005,
+        "ymin": -125.005,
+        "ymax": 125.005,
+        "zmin": 659.795,
+        "zmax": 689.805
+      }
+    },
+    {
+      "id": 13,
+      "name": "Headrest",
+      "part": "backrest",
+      "kind": "primitive",
+      "primitive_type": "filleted_box",
+      "operation": "join",
+      "parameters": {
+        "length": 250,
+        "width": 40,
+        "height": 150,
+        "fillet_val": 10
+      },
+      "attach": {
+        "to": "Backrest Frame",
+        "at": "top",
+        "my_anchor": "bottom"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -0.0,
+          299.929289,
+          1384.729289
+        ]
+      },
+      "bbox": {
+        "xmin": -125.0101,
+        "xmax": 125.0101,
+        "ymin": 279.9192,
+        "ymax": 319.9394,
+        "zmin": 1309.7192,
+        "zmax": 1459.7394
+      }
+    }
+  ]
+}

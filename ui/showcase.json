@@ -1,0 +1,177 @@
+[
+  {
+    "id": "impeller",
+    "title": "Centrifugal Compressor Impeller",
+    "blurb": "Custom freeform solid — host-verified and tokened.",
+    "tags": [
+      "single_solid",
+      "custom"
+    ],
+    "render": "renders/demo/output_Centrifugal_Compressor_Impeller.png",
+    "stl": "exports/demo/output_Centrifugal_Compressor_Impeller.stl",
+    "step": "exports/demo/output_Centrifugal_Compressor_Impeller.step",
+    "handoff": "exports/demo/output_Centrifugal_Compressor_Impeller.handoff.json",
+    "cq": "exports/demo/output_Centrifugal_Compressor_Impeller.cq.py",
+    "hero": true
+  },
+  {
+    "id": "turbine",
+    "title": "Turbine Blade with Mounting Root",
+    "blurb": "Revolved contour + mounting root — manufacturing-ready solid.",
+    "tags": [
+      "single_solid",
+      "contour"
+    ],
+    "render": "renders/demo/output_Turbine_Blade_with_Mounting_Root.png",
+    "stl": "exports/demo/output_Turbine_Blade_with_Mounting_Root.stl",
+    "step": "exports/demo/output_Turbine_Blade_with_Mounting_Root.step",
+    "handoff": "exports/demo/output_Turbine_Blade_with_Mounting_Root.handoff.json",
+    "cq": "exports/demo/output_Turbine_Blade_with_Mounting_Root.cq.py",
+    "hero": true
+  },
+  {
+    "id": "mug",
+    "title": "Mug with Handle",
+    "blurb": "Everyday single-solid reliability with custom handle path.",
+    "tags": [
+      "single_solid",
+      "custom"
+    ],
+    "render": "renders/demo/output_Mug_with_Handle.png",
+    "stl": "exports/demo/output_Mug_with_Handle.stl",
+    "step": "exports/demo/output_Mug_with_Handle.step",
+    "handoff": "exports/demo/output_Mug_with_Handle.handoff.json",
+    "cq": "exports/demo/output_Mug_with_Handle.cq.py",
+    "hero": true
+  },
+  {
+    "id": "bicycle",
+    "title": "Standard Adult Bicycle",
+    "blurb": "Multi-part joints and attach layout under host pose math.",
+    "tags": [
+      "assembly",
+      "joints"
+    ],
+    "render": "renders/demo/output_Standard_Adult_Bicycle.png",
+    "stl": "exports/demo/output_Standard_Adult_Bicycle.stl",
+    "step": "exports/demo/output_Standard_Adult_Bicycle.step",
+    "handoff": "exports/demo/output_Standard_Adult_Bicycle.handoff.json",
+    "cq": "exports/demo/output_Standard_Adult_Bicycle.cq.py",
+    "hero": false
+  },
+  {
+    "id": "gearbox",
+    "title": "Planetary Gearbox Assembly",
+    "blurb": "Multi-body assembly — coherent contact, not a bag of parts.",
+    "tags": [
+      "assembly"
+    ],
+    "render": "renders/demo/output_Planetary_Gearbox_Assembly.png",
+    "stl": "exports/demo/output_Planetary_Gearbox_Assembly.stl",
+    "step": "exports/demo/output_Planetary_Gearbox_Assembly.step",
+    "handoff": "exports/demo/output_Planetary_Gearbox_Assembly.handoff.json",
+    "cq": "exports/demo/output_Planetary_Gearbox_Assembly.cq.py",
+    "hero": true
+  },
+  {
+    "id": "chair",
+    "title": "Office Chair",
+    "blurb": "Large multi-part assembly with attach-based layout.",
+    "tags": [
+      "assembly",
+      "joints"
+    ],
+    "render": "renders/demo/output_Office_Chair.png",
+    "stl": "exports/demo/output_Office_Chair.stl",
+    "step": "exports/demo/output_Office_Chair.step",
+    "handoff": "exports/demo/output_Office_Chair.handoff.json",
+    "cq": "exports/demo/output_Office_Chair.cq.py",
+    "hero": false
+  },
+  {
+    "id": "fan",
+    "title": "Centrifugal Fan Impeller",
+    "blurb": "Radial pattern features fused into one solid body.",
+    "tags": [
+      "single_solid",
+      "pattern"
+    ],
+    "render": "renders/demo/output_Centrifugal_Fan_Impeller.png",
+    "stl": "exports/demo/output_Centrifugal_Fan_Impeller.stl",
+    "step": "exports/demo/output_Centrifugal_Fan_Impeller.step",
+    "handoff": "exports/demo/output_Centrifugal_Fan_Impeller.handoff.json",
+    "cq": "exports/demo/output_Centrifugal_Fan_Impeller.cq.py",
+    "hero": false
+  },
+  {
+    "id": "flange",
+    "title": "Flange with Lofted Transition",
+    "blurb": "Lofted contours with neck transition — host-built geometry.",
+    "tags": [
+      "single_solid",
+      "contour"
+    ],
+    "render": "renders/demo/output_Flange_with_Lofted_Transition_and_Neck.png",
+    "stl": "exports/demo/output_Flange_with_Lofted_Transition_and_Neck.stl",
+    "step": "exports/demo/output_Flange_with_Lofted_Transition_and_Neck.step",
+    "handoff": "exports/demo/output_Flange_with_Lofted_Transition_and_Neck.handoff.json",
+    "cq": "exports/demo/output_Flange_with_Lofted_Transition_and_Neck.cq.py",
+    "hero": false
+  },
+  {
+    "id": "mouse",
+    "title": "Ergonomic Gaming Mouse",
+    "blurb": "Organic form language as a verified single solid.",
+    "tags": [
+      "single_solid"
+    ],
+    "render": "renders/demo/output_Ergonomic_Gaming_Mouse.png",
+    "stl": "exports/demo/output_Ergonomic_Gaming_Mouse.stl",
+    "step": "exports/demo/output_Ergonomic_Gaming_Mouse.step",
+    "handoff": "exports/demo/output_Ergonomic_Gaming_Mouse.handoff.json",
+    "cq": "exports/demo/output_Ergonomic_Gaming_Mouse.cq.py",
+    "hero": false
+  },
+  {
+    "id": "ring",
+    "title": "Ring Gear",
+    "blurb": "Compact mechanical part — clean tokened export.",
+    "tags": [
+      "single_solid"
+    ],
+    "render": "renders/demo/output_Ring_Gear.png",
+    "stl": "exports/demo/output_Ring_Gear.stl",
+    "step": "exports/demo/output_Ring_Gear.step",
+    "handoff": "exports/demo/output_Ring_Gear.handoff.json",
+    "cq": "exports/demo/output_Ring_Gear.cq.py",
+    "hero": false
+  },
+  {
+    "id": "lamp",
+    "title": "Adjustable Desk Lamp",
+    "blurb": "Multi-feature product geometry with STEP handoff.",
+    "tags": [
+      "assembly"
+    ],
+    "render": "renders/demo/output_Adjustable_Desk_Lamp.png",
+    "stl": "exports/demo/output_Adjustable_Desk_Lamp.stl",
+    "step": "exports/demo/output_Adjustable_Desk_Lamp.step",
+    "handoff": "exports/demo/output_Adjustable_Desk_Lamp.handoff.json",
+    "cq": "exports/demo/output_Adjustable_Desk_Lamp.cq.py",
+    "hero": false
+  },
+  {
+    "id": "phone",
+    "title": "Wall-Mounted Phone Holder",
+    "blurb": "Practical print-ready part from a plain-language prompt.",
+    "tags": [
+      "single_solid"
+    ],
+    "render": "renders/demo/output_Wall-Mounted_Phone_Holder.png",
+    "stl": "exports/demo/output_Wall-Mounted_Phone_Holder.stl",
+    "step": "exports/demo/output_Wall-Mounted_Phone_Holder.step",
+    "handoff": "exports/demo/output_Wall-Mounted_Phone_Holder.handoff.json",
+    "cq": "exports/demo/output_Wall-Mounted_Phone_Holder.cq.py",
+    "hero": false
+  }
+]

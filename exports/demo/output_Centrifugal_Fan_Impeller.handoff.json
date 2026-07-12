@@ -1,0 +1,169 @@
+{
+  "schema": "forgecad.handoff.v1",
+  "title": "Centrifugal Fan Impeller",
+  "assembly_kind": "single_solid",
+  "units": "mm",
+  "placement_exact": true,
+  "measured_bbox": {
+    "width": 300.0,
+    "length": 300.167,
+    "height": 90.0
+  },
+  "verification_token": "6d3337293d17582e95f3a45b158a77ad38587d749ae50a249ff53363df3d4100",
+  "feature_count": 3,
+  "features": [
+    {
+      "id": 1,
+      "name": "hub_backplate",
+      "part": null,
+      "kind": "contour",
+      "primitive_type": "revolved_profile",
+      "operation": "new",
+      "parameters": {
+        "profile": [
+          [
+            150,
+            0
+          ],
+          [
+            150,
+            10
+          ],
+          [
+            20,
+            50
+          ]
+        ],
+        "end_fillet": 0
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -150.0,
+        "xmax": 150.0,
+        "ymin": -150.0,
+        "ymax": 150.0,
+        "zmin": 0.0,
+        "zmax": 50.0
+      }
+    },
+    {
+      "id": 2,
+      "name": "blades",
+      "part": null,
+      "kind": "contour",
+      "primitive_type": "lofted_sections",
+      "operation": "join",
+      "parameters": {
+        "sections": [
+          [
+            20,
+            -45,
+            -2.5,
+            -45,
+            2.5,
+            -90,
+            2.5,
+            -90,
+            -2.5
+          ],
+          [
+            78.528,
+            -25,
+            30.027,
+            -25,
+            35.027,
+            -60,
+            35.027,
+            -60,
+            30.027
+          ],
+          [
+            106.066,
+            -5,
+            103.566,
+            -5,
+            108.566,
+            -30,
+            108.566,
+            -30,
+            103.566
+          ]
+        ]
+      },
+      "pattern": {
+        "kind": "radial",
+        "count": 5,
+        "axis": "z",
+        "center": [
+          0,
+          0,
+          0
+        ],
+        "sweep_deg": 360
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          90.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": 20.0,
+        "xmax": 106.066,
+        "ymin": -2.5,
+        "ymax": 108.566,
+        "zmin": 5.0,
+        "zmax": 90.0
+      }
+    },
+    {
+      "id": 3,
+      "name": "shaft_bore",
+      "part": null,
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "cut",
+      "parameters": {
+        "radius": 15,
+        "height": 100
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -15.0,
+        "xmax": 15.0,
+        "ymin": -15.0,
+        "ymax": 15.0,
+        "zmin": -50.0,
+        "zmax": 50.0
+      }
+    }
+  ]
+}

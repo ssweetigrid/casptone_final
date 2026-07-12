@@ -27,6 +27,7 @@ import html
 import json
 import mimetypes
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -43,8 +44,10 @@ REFS = ROOT / "refs"; REFS.mkdir(exist_ok=True)
 LOGS = ROOT / "logs"
 RENDERS = ROOT / "renders"
 EXPORTS = ROOT / "exports"
-STATIC = ROOT / "ui" / "static"
+UI_DIR = ROOT / "ui"
+STATIC = UI_DIR / "static"
 STATIC.mkdir(parents=True, exist_ok=True)
+SHOWCASE_PATH = UI_DIR / "showcase.json"
 
 print("Starting ForgeCAD UI server, loading 3D kernels (this may take a few seconds)...", flush=True)
 import orchestrator  # noqa: E402
@@ -116,16 +119,21 @@ def _parse_cookies(handler) -> dict:
 
 
 def _current_user(handler) -> dict:
-    """Logged-in user dict or soft default when auth off."""
+    """Logged-in user dict or soft default when auth off.
+
+    A valid session cookie (e.g. from OAuth) is honored even when FORGECAD_AUTH is off, so
+    the Login → dashboard flow works as a standalone feature.
+    """
+    tok = _parse_cookies(handler).get(COOKIE_SESSION)
+    if tok and auth_store:
+        user = auth_store.session_user(tok)
+        if user:
+            user["auth"] = True
+            return user
     if not _auth_on():
         # soft multi-user label
         u = handler.headers.get("X-User") or "default"
         return {"id": 0, "username": u, "is_admin": False, "auth": False}
-    tok = _parse_cookies(handler).get(COOKIE_SESSION)
-    user = auth_store.session_user(tok) if tok else None
-    if user:
-        user["auth"] = True
-        return user
     return None
 
 
@@ -151,6 +159,101 @@ def _clear_session_cookie(handler):
         "Set-Cookie",
         f"{COOKIE_SESSION}=; Path=/; HttpOnly; Max-Age=0",
     )
+
+
+# ----------------------------------------------------------------- OAuth (Google)
+COOKIE_OAUTH_STATE = "forgecad_oauth_state"
+
+
+def _oauth_conf() -> dict:
+    return {
+        "client_id": os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "").strip(),
+        "client_secret": os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "").strip(),
+        "redirect": os.environ.get("GOOGLE_OAUTH_REDIRECT_URI", "").strip(),
+    }
+
+
+def _oauth_enabled() -> bool:
+    c = _oauth_conf()
+    return bool(c["client_id"] and c["client_secret"])
+
+
+def _oauth_redirect_uri(handler) -> str:
+    c = _oauth_conf()
+    if c["redirect"]:
+        return c["redirect"]
+    host = handler.headers.get("Host") or "127.0.0.1:8765"
+    return f"http://{host}/auth/google/callback"
+
+
+def _oauth_user(username: str) -> dict:
+    """Get-or-create an auth_store user for an external identity (OAuth email / demo)."""
+    username = (username or "guest").strip().lower() or "guest"
+    if not auth_store:
+        return {"id": 0, "username": username}
+    conn = auth_store.connect()
+    row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+    if row:
+        return {"id": row["id"], "username": row["username"], "is_admin": bool(row["is_admin"])}
+    return auth_store.create_user(username, secrets.token_urlsafe(24))
+
+
+def _oauth_exchange_google(code: str, redirect_uri: str):
+    """Exchange an auth code for the user's email via Google. Returns email or None."""
+    import urllib.request
+    c = _oauth_conf()
+    try:
+        data = urllib.parse.urlencode({
+            "code": code,
+            "client_id": c["client_id"],
+            "client_secret": c["client_secret"],
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+        }).encode("utf-8")
+        req = urllib.request.Request("https://oauth2.googleapis.com/token", data=data)
+        tok = json.loads(urllib.request.urlopen(req, timeout=10).read().decode("utf-8"))
+        at = tok.get("access_token")
+        if not at:
+            return None
+        req2 = urllib.request.Request(
+            "https://openidconnect.googleapis.com/v1/userinfo",
+            headers={"Authorization": f"Bearer {at}"},
+        )
+        info = json.loads(urllib.request.urlopen(req2, timeout=10).read().decode("utf-8"))
+        return info.get("email") or info.get("sub")
+    except Exception as e:
+        print(f"[oauth] google exchange failed: {e}", flush=True)
+        return None
+
+
+def _login_page_body(msg: str = "") -> str:
+    note = f'<p class="err">{html.escape(msg)}</p>' if msg else ""
+    if _oauth_enabled():
+        dev = ""
+    else:
+        dev = ('<p class="note">Dev mode — set <code>GOOGLE_OAUTH_CLIENT_ID</code> / '
+               '<code>GOOGLE_OAUTH_CLIENT_SECRET</code> for real Google sign-in. '
+               '“Continue” signs you into a demo account so you can reach the dashboard.</p>')
+    pw = ""
+    if _auth_on() and auth_pages:
+        pw = ('<details class="advanced-box"><summary>Use a username &amp; password</summary>'
+              + auth_pages.login_body("", "/me") + '</details>')
+    return f"""
+<div class="login-wrap">
+  <p class="login-brand">ForgeCAD</p>
+  <h1 class="login-title">Make it solid.</h1>
+  <p class="login-lead">Log in to design, verify and manage your CAD.</p>
+  {note}
+  <div class="login-card">
+    <a class="login-google" href="/auth/google/login">
+      <span class="login-g">G</span> Continue with Google
+    </a>
+    {dev}
+  </div>
+  {pw}
+  <p class="note login-back"><a href="/">← Back to the story</a></p>
+</div>
+"""
 
 
 
@@ -916,28 +1019,241 @@ def _tail(path, n=40):
     return ""
 
 
-def _nav() -> str:
-    """Simple primary nav + More menu + Temporal chip. Teachable in seconds."""
+def _memory_page(object_key: str = None) -> bytes:
+    """Colorful structure-memory graph + learning KPIs (proves self-learning)."""
+    try:
+        import structure_store as _ss
+        summ = _ss.summary()
+        learn = _ss.learning_report()
+        ok_filter = (object_key or "").strip() or ""
+    except Exception as e:
+        return _page(f"<h1>Memory</h1><p class='err'>structure_store unavailable: "
+                     f"{html.escape(str(e))}</p>", wide=True, title="ForgeCAD — Memory")
+
+    kpis = f"""
+<div class="kpi-row" style="display:flex;flex-wrap:wrap;gap:12px;margin:12px 0 20px">
+  <div class="card" style="min-width:140px;padding:12px"><b>{summ.get('n_cards', 0)}</b><br><span class="note">structure cards</span></div>
+  <div class="card" style="min-width:140px;padding:12px"><b>{learn.get('hit_rate', 0)}</b><br><span class="note">seed hit rate</span></div>
+  <div class="card" style="min-width:140px;padding:12px"><b>{learn.get('avg_iters_seed') if learn.get('avg_iters_seed') is not None else '—'}</b>
+    <br><span class="note">avg BVR when seeded</span></div>
+  <div class="card" style="min-width:140px;padding:12px"><b>{learn.get('avg_iters_cold') if learn.get('avg_iters_cold') is not None else '—'}</b>
+    <br><span class="note">avg BVR cold</span></div>
+  <div class="card" style="min-width:140px;padding:12px"><b>{learn.get('avg_tokens_seed') if learn.get('avg_tokens_seed') is not None else '—'}</b>
+    <br><span class="note">avg tokens seeded</span></div>
+  <div class="card" style="min-width:140px;padding:12px"><b>{learn.get('avg_tokens_cold') if learn.get('avg_tokens_cold') is not None else '—'}</b>
+    <br><span class="note">avg tokens cold</span></div>
+  <div class="card" style="min-width:140px;padding:12px"><b>{summ.get('n_human_approved', 0)}</b><br><span class="note">human approved</span></div>
+  <div class="card" style="min-width:140px;padding:12px"><b>{summ.get('n_freeform', 0)}</b><br><span class="note">freeform cards</span></div>
+</div>
+<p class="note">Getting smarter signal: <b>{"yes" if learn.get("getting_smarter_signal") else "building…"}</b>
+ — extraction is a <b>structured plan walk</b> (parts + attach), not NLP regex.
+ Freeform is in the graph; code is never seeded. Approve in Review promotes confidence.</p>
+"""
+    filt = html.escape(ok_filter)
+    body = f"""
+<h1>Structure Memory</h1>
+{kpis}
+<form method="get" action="/memory" style="margin-bottom:12px">
+  <label>Filter object_key <input name="object_key" value="{filt}" placeholder="chair / mug / impeller"/></label>
+  <button class="btn" type="submit">Filter</button>
+  <a class="btn secondary" href="/memory">Clear</a>
+</form>
+<div id="mem-controls" class="mem-controls">
+  <span class="mem-controls-lab">Show</span>
+  <label class="mem-chk"><input type="checkbox" id="f-design" checked> <span style="color:#3b82f6">●</span> Designs</label>
+  <label class="mem-chk"><input type="checkbox" id="f-role" checked> <span style="color:#a78bfa">●</span> Roles</label>
+  <label class="mem-chk"><input type="checkbox" id="f-approved"> <span style="color:#22c55e">●</span> Approved only</label>
+  <label class="mem-chk"><input type="checkbox" id="f-freeform"> <span style="color:#f97316">●</span> Freeform only</label>
+  <span class="mem-controls-sep"></span>
+  <label class="mem-chk"><input type="checkbox" id="f-mates" checked> <span style="color:#eab308">—</span> MATES</label>
+  <label class="mem-chk"><input type="checkbox" id="f-used" checked> <span style="color:#ec4899">- -</span> USED_FROM</label>
+</div>
+<div id="mem-graph" style="height:560px;border:1px solid #334155;border-radius:12px;background:#0f172a"></div>
+<div id="mem-detail" class="card" style="margin-top:16px;padding:12px;min-height:80px">
+  <span class="note">Click a design node for details.</span>
+</div>
+<script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
+<script>
+(async function() {{
+  const q = new URLSearchParams(location.search);
+  const ok = q.get('object_key') || '';
+  const url = '/api/structure/graph' + (ok ? ('?object_key=' + encodeURIComponent(ok)) : '');
+  let data;
+  try {{
+    data = await (await fetch(url)).json();
+  }} catch (e) {{
+    document.getElementById('mem-detail').innerHTML = '<p class="err">Failed to load graph</p>';
+    return;
+  }}
+  if (!data.ok) {{
+    document.getElementById('mem-detail').innerHTML = '<p class="err">' + (data.error||'error') + '</p>';
+    return;
+  }}
+  const allNodes = (data.nodes||[]).map(n => ({{
+    id: n.id, label: n.label, title: n.title, color: n.color, group: n.group,
+    font: {{ color: '#e2e8f0' }}, shape: n.group === 'design' ? 'box' : 'ellipse',
+    card_id: n.card_id, object_key: n.object_key, human_approved: n.human_approved,
+    contains_freeform: n.contains_freeform, confidence: n.confidence
+  }}));
+  const allEdges = (data.edges||[]).map((e,i) => ({{
+    id: i, from: e.from, to: e.to, label: e.label || '', dashes: !!e.dashes,
+    arrows: e.arrows || undefined, color: e.color || {{ color: '#94a3b8' }},
+    font: {{ color: '#94a3b8', size: 10 }}, kind: e.kind
+  }}));
+  const nodes = new vis.DataSet(allNodes);
+  const edges = new vis.DataSet(allEdges);
+  const net = new vis.Network(document.getElementById('mem-graph'), {{nodes, edges}}, {{
+    physics: {{ stabilization: true, barnesHut: {{ gravitationalConstant: -8000, springLength: 120 }} }},
+    interaction: {{ hover: true, tooltipDelay: 80 }},
+    edges: {{ smooth: {{ type: 'continuous' }} }},
+  }});
+  function chk(id) {{ const e = document.getElementById(id); return e ? e.checked : true; }}
+  function applyFilter() {{
+    const showDesign = chk('f-design'), showRole = chk('f-role');
+    const approvedOnly = chk('f-approved'), freeformOnly = chk('f-freeform');
+    const showMates = chk('f-mates'), showUsed = chk('f-used');
+    const vis_nodes = allNodes.filter(n => {{
+      if (n.group === 'design') {{
+        if (!showDesign) return false;
+        if (approvedOnly && !n.human_approved) return false;
+        if (freeformOnly && !n.contains_freeform) return false;
+        return true;
+      }}
+      return showRole;
+    }});
+    const ids = {{}}; vis_nodes.forEach(n => ids[n.id] = 1);
+    const vis_edges = allEdges.filter(e => {{
+      if (!ids[e.from] || !ids[e.to]) return false;
+      const k = (e.kind || e.label || '').toString().toUpperCase();
+      if (k.indexOf('USED') >= 0) return showUsed;
+      if (k.indexOf('MATE') >= 0) return showMates;
+      return true;
+    }});
+    nodes.clear(); nodes.add(vis_nodes);
+    edges.clear(); edges.add(vis_edges);
+  }}
+  ['f-design','f-role','f-approved','f-freeform','f-mates','f-used'].forEach(function(id){{
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('change', applyFilter);
+  }});
+  applyFilter();
+  net.on('click', function(p) {{
+    const el = document.getElementById('mem-detail');
+    if (!p.nodes || !p.nodes.length) {{
+      el.innerHTML = '<span class="note">Click a design node for details.</span>';
+      return;
+    }}
+    const n = nodes.get(p.nodes[0]);
+    if (!n) return;
+    if (n.group === 'design') {{
+      const conn = net.getConnectedNodes(n.id).map(function(id){{ const m = nodes.get(id); return m ? m.label : id; }});
+      el.innerHTML = '<h3 style="margin:0 0 10px">' + (n.label||'') + '</h3>'
+        + '<div class="mem-fields">'
+        + '<div><span class="mem-k">object</span><b>' + (n.object_key||'—') + '</b></div>'
+        + '<div><span class="mem-k">card id</span><code>' + (n.card_id||'—') + '</code></div>'
+        + '<div><span class="mem-k">confidence</span><b>' + (n.confidence??'—') + '</b></div>'
+        + '<div><span class="mem-k">freeform</span>' + (n.contains_freeform ? 'yes' : 'no') + '</div>'
+        + '<div><span class="mem-k">human approved</span>' + (n.human_approved ? '<span class="ok">yes</span>' : 'no') + '</div>'
+        + '<div><span class="mem-k">connected roles</span>' + (conn.length ? conn.join(', ') : '—') + '</div>'
+        + '</div>'
+        + '<p class="note" style="margin-top:10px">Extraction is a structured GeometryPlan walk '
+        + '(parts + attach mates) — not NLP regex. Freeform code is never seeded; approving in '
+        + 'Review promotes confidence.</p>';
+    }} else {{
+      const users = net.getConnectedNodes(n.id).map(function(id){{ const m = nodes.get(id); return m ? m.label : id; }});
+      el.innerHTML = '<h3 style="margin:0 0 8px">Role: ' + (n.label||'') + '</h3>'
+        + '<p class="note">A shared part role reused across designs (seat, leg, hub, blade …).</p>'
+        + '<div class="mem-fields"><div><span class="mem-k">used in</span>' + (users.length ? users.join(', ') : '—') + '</div></div>';
+    }}
+  }});
+}})();
+</script>
+<p class="note" style="margin-top:16px">
+  CLI: <code>python -m structure_store learning-report</code> ·
+  <code>python -m structure_store tree Office</code> ·
+  <code>python -m structure_store seed "4-leg stool"</code>
+</p>
+"""
+    return _console_shell(body, active="memory", title="ForgeCAD — Memory", wide=True)
+
+
+def _load_showcase() -> list:
+    """Curated investor demos from ui/showcase.json (fail-open)."""
+    try:
+        if SHOWCASE_PATH.is_file():
+            data = json.loads(SHOWCASE_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                out = []
+                for item in data:
+                    if not isinstance(item, dict):
+                        continue
+                    ren = item.get("render") or ""
+                    if ren and not (ROOT / ren).is_file():
+                        continue
+                    out.append(item)
+                return out
+    except Exception as e:
+        print(f"[ui] showcase load failed: {e}", flush=True)
+    return []
+
+
+def _asset_url(rel: str) -> str:
+    return "/asset?path=" + urllib.parse.quote(str(rel or "").lstrip("/"))
+
+
+def _dl_url(rel: str) -> str:
+    return "/download?path=" + urllib.parse.quote(str(rel or "").lstrip("/"))
+
+
+def _img_url(rel: str) -> str:
+    return "/render?path=" + urllib.parse.quote(str(rel or "").lstrip("/"))
+
+
+def _nav(mode: str = "product") -> str:
+    """Dual chrome: product (users/investors) vs lab (technical presentation)."""
+    mode = "lab" if mode == "lab" else "product"
+    brand_href = "/" if mode == "product" else "/lab"
+    brand = ('<a class="nav-brand" href="' + brand_href + '">'
+             '<span class="nav-logo">FC</span>'
+             '<span class="nav-title">ForgeCAD'
+             f'<span>{"engineering lab" if mode == "lab" else "text → verified CAD"}</span>'
+             '</span></a>')
+    auth_bit = ""
+    if _auth_on():
+        auth_bit = ('<a class="btn" href="/login">Log in</a>'
+                    '<a class="btn" href="/logout">Log out</a>')
+
+    if mode == "product":
+        # Journey site: Logo · Log in only
+        brand = ('<a class="nav-brand" href="/">'
+                 '<span class="nav-logo">FC</span>'
+                 '<span class="nav-title">ForgeCAD</span></a>')
+        links = [
+            '<a class="btn btn-primary" href="/login">Log in</a>',
+        ]
+        return ('<div class="nav nav-product"><div class="nav-inner">' + brand
+                + '<span class="spacer"></span>'
+                + '<div class="nav-links">' + "".join(links) + '</div>'
+                + '</div></div>')
+
     st = _temporal_status()
     ui_url = st.get("web_ui_url") or _temporal_ui_url()
-    # Primary: Design · Live · Review · My usage
     primary = [
-        ("/", "Design", "Start a design: prompt → clarify → run."),
-        ("/board", "Live", "All concurrent jobs + tool timeline (multi-run board)."),
-        ("/review", "Review", "Approve product PASS after STL + renders."),
-        ("/me", "My usage", "Your runs, tokens, and estimated cost."),
+        ("/studio", "Studio"),
+        ("/board", "Live"),
+        ("/review", "Review"),
+        ("/runs", "History"),
+        ("/temporal", "Temporal"),
+        ("/benchmark", "Benchmark"),
+        ("/memory", "Memory"),
     ]
-    links = []
-    for href, label, tip in primary:
-        links.append(f'<a class="btn" href="{html.escape(href)}">{html.escape(label)}</a>'
-                     f'{_info(tip)}')
-    # Secondary under "More"
+    links = [f'<a class="btn" href="{html.escape(h)}">{html.escape(lab)}</a>'
+             for h, lab in primary]
     more_items = [
         ("/status", "Focused live"),
-        ("/runs", "History"),
         ("/gallery", "Gallery"),
-        ("/benchmark", "Benchmark"),
-        ("/temporal", "Temporal control"),
+        ("/analytics", "Analytics"),
+        ("/", "Product home"),
     ]
     if st.get("web_ui_reachable"):
         more_items.append((ui_url, "Temporal Web UI ↗"))
@@ -954,7 +1270,7 @@ def _nav() -> str:
     health = st.get("health") or "off"
     if health == "healthy":
         badge = (f'<span class="badge on">Temporal: healthy</span>'
-                 f'{_info("gRPC + Web UI + worker up. Still prefer direct mode for demos.")}')
+                 f'{_info("gRPC + Web UI + worker up. Prefer direct mode for demos.")}')
     elif health == "partial":
         reason = []
         if st.get("dual_listeners"):
@@ -970,16 +1286,10 @@ def _nav() -> str:
         badge = ('<span class="badge off">Temporal: off</span>'
                  + _info("Normal demos use direct mode (no Temporal needed)."))
 
-    brand = ('<a class="nav-brand" href="/">'
-             '<span class="nav-logo">FC</span>'
-             '<span class="nav-title">ForgeCAD<span>text → verified CAD</span></span></a>')
-    auth_bit = ""
-    if _auth_on():
-        auth_bit = ('<a class="btn" href="/login">Log in</a>'
-                    '<a class="btn" href="/logout">Log out</a>')
-    return ('<div class="nav">' + brand
-            + '<div class="nav-links">' + "".join(links) + more + '</div>'
-            + '<span class="spacer"></span>' + auth_bit + badge + '</div>')
+    return ('<div class="nav"><div class="nav-inner">' + brand
+            + '<div class="nav-links">' + "".join(links) + more
+            + '<a class="btn btn-ghost" href="/">Exit Lab</a></div>'
+            + '<span class="spacer"></span>' + auth_bit + badge + '</div></div>')
 
 
 def _stage_strip(active: str = "intent") -> str:
@@ -1008,8 +1318,19 @@ def _stage_strip(active: str = "intent") -> str:
     return f'<div class="stage-strip" role="list">{"".join(bits)}</div>'
 
 
-def _page(body: str, *, wide: bool = False, title: str = "ForgeCAD") -> bytes:
-    shell = "shell wide" if wide else "shell"
+def _page(body: str, *, wide: bool = False, full: bool = False, title: str = "ForgeCAD",
+          mode: str = "product", viewer: bool = False) -> bytes:
+    if full:
+        shell = "shell full"
+    elif wide:
+        shell = "shell wide"
+    else:
+        shell = "shell"
+    body_cls = "app-body mode-lab" if mode == "lab" else "app-body"
+    viewer_js = ('<script defer src="/static/viewer.js"></script>' + '<script defer src="/static/journey.js"></script>') if viewer else ""
+    footer_lab = ('<a href="/board">Live</a> · <a href="/review">Review</a> · '
+                  '<a href="/temporal">Temporal</a> · <a href="/">Product</a>')
+    footer_prod = ('<a href="/login">Log in</a> · <a href="/lab">Engineering Lab</a>')
     return (f"""<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
@@ -1017,96 +1338,508 @@ def _page(body: str, *, wide: bool = False, title: str = "ForgeCAD") -> bytes:
 <title>{html.escape(title)}</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Fraunces:opsz,wght@9..144,400;9..144,600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@500;600;700;800&family=Geist:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/forgecad.css">
 <script defer src="/static/forgecad.js"></script>
+{viewer_js}
 </head>
-<body class="app-body">
-{_nav()}
+<body class="{body_cls}">
+{_nav(mode)}
 <main class="{shell}">{body}</main>
 <footer class="app-footer">
   <span>ForgeCAD · RLM proposes · host grades · Geometry OK ≠ product PASS</span>
   <span class="footer-links">
-    <a href="/board">Live</a> · <a href="/review">Review</a> · <a href="/docs">Docs</a>
+    {footer_lab if mode == "lab" else footer_prod}
   </span>
 </footer>
 </body></html>""").encode("utf-8")
 
 
-def _home() -> bytes:
-    caps = [
-        ("01", "Agent proposes · Host grades",
-         "The RLM authors a GeometryPlan; CadQuery/MeshLib on the host build and verify. "
-         "The model never grades its own work."),
-        ("02", "Joint-centric layout",
-         "Named joints (flush, member, coaxial, insertion) — host owns pose math so tubes and "
-         "axles stop thrashing on guessed Euler angles."),
-        ("03", "Deterministic kernel",
-         "Same plan → same solid. Primitives, attach mates, patterns, and freeform custom steps "
-         "compile through one trusted builder."),
-        ("04", "Unforgeable token",
-         "A run only completes with a signed verification token minted on a real PASS — "
-         "no hollow FINAL."),
-        ("05", "Multi-view evidence",
-         "Every iteration can render; fidelity is advisory, soundness is hard. Browse the full "
-         "gallery per run."),
-        ("06", "Durable Temporal stages",
-         "Coarse stages: create → clarify → rlm_design → host_finalize → export → ingest. "
-         "Tool detail lives on the Live board, not Temporal history."),
-    ]
-    cards = "".join(
-        f'<article class="cap"><div class="cap-icon">{n}</div><h3>{html.escape(t)}</h3>'
-        f'<p>{html.escape(d)}</p></article>'
-        for n, t, d in caps
+def _console_shell(body: str, *, active: str = "", title: str = "ForgeCAD",
+                   wide: bool = False, viewer: bool = False) -> bytes:
+    """Authenticated console chrome: persistent left sidebar (New design + live Runs list + nav
+    + Advanced) · top bar (search · Dashboard · user · Log out) · content. Consistent dark theme.
+    Reads the current user from the request-scoped thread-local (_TLS.user)."""
+    user = getattr(_TLS, "user", None) or {}
+    uname = user.get("username") or "you"
+    initial = (str(uname)[:1] or "u").upper()
+    viewer_js = '<script defer src="/static/viewer.js"></script>' if viewer else ""
+    build = os.environ.get("FORGECAD_BUILD") or "local"
+
+    def nav_item(href, key, label, icon):
+        cls = "cns-nav-item" + (" is-active" if active == key else "")
+        return (f'<a class="{cls}" href="{href}"><span class="cns-nav-ico">{icon}</span>'
+                f'<span class="cns-nav-lab">{label}</span></a>')
+
+    sidebar = (
+        '<aside class="cns-side">'
+        '<a class="cns-brand" href="/"><span class="cns-logo">FC</span>'
+        '<span class="cns-brand-t">ForgeCAD</span></a>'
+        '<a class="cns-new" href="/studio"><span class="cns-new-plus">+</span> New design</a>'
+        '<div class="cns-runs-head"><span>Runs</span>'
+        '<span class="cns-runs-count" id="cns-runs-count"></span></div>'
+        '<div class="cns-runs" id="console-runs">'
+        '<p class="cns-runs-empty">Loading…</p></div>'
+        '<nav class="cns-nav">'
+        + nav_item("/review", "review", "Review", "&#10003;")
+        + nav_item("/gallery", "gallery", "Gallery", "&#9635;")
+        + nav_item("/board", "board", "Live board", "&#8776;")
+        + nav_item("/temporal", "temporal", "Durability", "&#9203;")
+        + nav_item("/benchmark", "benchmark", "Benchmark", "&#9636;")
+        + nav_item("/memory", "memory", "Memory", "&#9672;")
+        + '</nav>'
+        f'<div class="cns-side-foot"><span class="cns-dot"></span> host ready'
+        f'<span class="cns-build">build {html.escape(build)}</span></div>'
+        '</aside>'
     )
-    body = f"""
-{_stage_strip("intent")}
-<div class="hero design-hero">
-  <div class="hero-copy">
-    <div class="hero-kicker">Geometry Agent Harness</div>
-    <h1>Text → <em>verified</em> CAD</h1>
-    <p class="hero-lead">Describe a part or assembly. The RLM plans; the host builds, verifies,
-    and tokens. You approve product <b>PASS</b> only after Geometry OK.</p>
-    <div class="card intent-card">
-      <form method="POST" action="/clarify" enctype="multipart/form-data" class="intent-form">
-        <label>Design prompt {_info("Describe the object in plain words. e.g. 'design a centrifugal compressor impeller' or 'a bicycle with 26-inch wheels'.")}</label>
-        <textarea name="prompt" rows="5" placeholder="e.g. design a centrifugal compressor impeller"></textarea>
-        <div class="intent-row">
-          <div class="intent-field">
-            <label>Reference image <span class="muted">(optional)</span></label>
-            <input type="file" name="image" accept="image/*">
-          </div>
-          <button type="submit" class="btn-primary">Continue → clarify</button>
-        </div>
-      </form>
-      <p class="note intent-note">Local-only · concurrent cap <code>FORGECAD_MAX_CONCURRENT_RUNS</code>
-      · geometry slots <code>FORGECAD_GEOMETRY_PARALLELISM=1</code> by default</p>
-    </div>
-  </div>
-  <aside class="hero-panel" aria-label="Product badges">
-    <div class="badge-stack">
-      <div class="product-badge ok"><span class="pb-dot"></span> Geometry OK</div>
-      <div class="product-badge warn"><span class="pb-dot"></span> Needs human review</div>
-      <div class="product-badge pass"><span class="pb-dot"></span> PASS (human approved)</div>
-      <div class="product-badge fail"><span class="pb-dot"></span> Geometry FAIL</div>
-    </div>
-    <div class="hero-visual" aria-hidden="true">
-      <div class="hero-grid"></div>
-      <div class="hero-orb"></div>
-    </div>
-    <p class="note panel-note"><a href="/board">Open Live board</a> for concurrent jobs &amp; tool timeline.
-    Temporal shows <b>coarse stages only</b> — detail is on Board.</p>
-  </aside>
+    topbar = (
+        '<header class="cns-top">'
+        '<div class="cns-search"><span class="cns-search-ico">&#9906;</span>'
+        '<input type="search" id="cns-search" placeholder="Search runs…" autocomplete="off">'
+        '<kbd class="cns-kbd">&#8984;K</kbd>'
+        '<div class="cns-search-menu" id="cns-search-menu" hidden></div></div>'
+        '<span class="spacer"></span>'
+        f'<a class="cns-top-link{" is-active" if active == "home" else ""}" href="/home">Dashboard</a>'
+        f'<span class="cns-user"><span class="cns-avatar">{html.escape(initial)}</span>'
+        f'<span class="cns-uname">{html.escape(str(uname))}</span></span>'
+        '<a class="cns-logout" href="/logout">Log out</a>'
+        '</header>'
+    )
+    main_cls = "cns-main wide" if wide else "cns-main"
+    return (f"""<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{html.escape(title)}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@500;600;700;800&family=Geist:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/static/forgecad.css">
+<script defer src="/static/forgecad.js"></script>
+<script defer src="/static/console.js"></script>
+{viewer_js}
+</head>
+<body class="app-body cns-body">
+<div class="cns-shell">
+{sidebar}
+<div class="cns-col">
+{topbar}
+<main class="{main_cls}" data-active="{html.escape(active)}">{body}</main>
 </div>
-<section class="section-block">
-  <div class="section-head">
-    <h2>Platform capabilities</h2>
-    <p class="note">Why this is not “AI writes CAD once and hopes.”</p>
+</div>
+</body></html>""").encode("utf-8")
+
+
+def _dashboard_body(summary: dict) -> str:
+    """Rich operator dashboard: headline stats + active + recent, all linked to /run."""
+    s = summary or {}
+    n = int(s.get("n_runs") or 0)
+    passed = int(s.get("geometry_pass") or 0)
+    rate = f"{round(100 * passed / n)}%" if n else "—"
+    pin = int(s.get("prompt_tokens") or 0)
+    pout = int(s.get("completion_tokens") or 0)
+    pcached = int(s.get("cached_tokens") or 0)
+    cost = s.get("est_cost") or 0
+    uname = html.escape(str(s.get("username") or "you"))
+
+    def card(v, label, accent=""):
+        return (f'<div class="dash-card {accent}"><div class="dash-v">{v}</div>'
+                f'<div class="dash-l">{label}</div></div>')
+
+    cards = "".join([
+        card(f"{n:,}", "Designs run"),
+        card(f"{passed:,}", "Builds passed", "ok"),
+        card(rate, "Pass rate"),
+        card(f"{pin:,}", "Tokens in"),
+        card(f"{pout:,}", "Tokens out"),
+        card(f"{pcached:,}", "Cached"),
+        card(f"${cost}", "Est. cost", "accent"),
+    ])
+    active_rows = ""
+    for r in (s.get("active") or []):
+        rid = html.escape(str(r.get("run_id") or ""))
+        active_rows += (f'<a class="dash-run" href="/run?run={rid}">'
+                        f'<span class="cns-run-dot run"></span>'
+                        f'<span class="dash-run-t">{html.escape(str(r.get("prompt") or rid))}</span>'
+                        f'<span class="cns-run-badge run">{html.escape(str(r.get("status") or "running"))}</span></a>')
+    active_html = active_rows or ('<p class="note">No active runs. Start a '
+                                  '<a href="/studio">New design</a>.</p>')
+    rows = ""
+    for r in (s.get("recent") or [])[:20]:
+        rid = html.escape(str(r.get("run_id") or ""))
+        v = str(r.get("final_verdict") or "—")
+        vcls = "ok" if v.upper() == "PASS" else ("err" if v.upper() == "FAIL" else "")
+        rows += (f'<tr><td><a href="/run?run={rid}">'
+                 f'{html.escape(str(r.get("title") or r.get("prompt") or rid)[:52])}</a></td>'
+                 f'<td class="{vcls}">{html.escape(v)}</td>'
+                 f'<td>{html.escape(str(r.get("prompt_tokens") or 0))}/'
+                 f'{html.escape(str(r.get("completion_tokens") or 0))}</td>'
+                 f'<td>${html.escape(str(r.get("est_cost") or 0))}</td>'
+                 f'<td class="note">{html.escape(str(r.get("started_at") or "")[:16].replace("T", " "))}</td></tr>')
+    recent_html = (f'<div class="tablewrap"><table><tr><th>design</th><th>verdict</th>'
+                   f'<th>tok in/out</th><th>cost</th><th>when</th></tr>{rows}</table></div>') if rows \
+        else '<p class="note">No runs attributed yet — finish a run to see it here.</p>'
+    note = html.escape(s.get("cost_note") or "")
+    return (f'<div class="dash-head"><h1>Dashboard</h1>'
+            f'<span class="dash-user"><span class="cns-avatar">{uname[:1].upper()}</span>{uname}</span>'
+            f'<span class="spacer"></span>'
+            f'<a class="btn-primary" href="/studio" style="text-decoration:none">+ New design</a></div>'
+            f'<p class="note">Your designs, host verifications, token usage and estimated cost — '
+            f'everything links through to the run.</p>'
+            + (f'<p class="note">{note}</p>' if note else '')
+            + f'<div class="dash-cards">{cards}</div>'
+            + f'<div class="section-card"><h2>Active now</h2>{active_html}</div>'
+            + f'<div class="section-card"><h2>Recent runs</h2>{recent_html}</div>')
+
+
+def _showcase_cards_html(items: list = None, *, limit: int = None) -> str:
+    import base64
+    items = items if items is not None else _load_showcase()
+    if limit:
+        items = items[:limit]
+    cards = []
+    for it in items:
+        payload_obj = {
+            "id": it.get("id"),
+            "title": it.get("title"),
+            "blurb": it.get("blurb"),
+            "tags": it.get("tags") or [],
+            "render": it.get("render"),
+            "stl": it.get("stl"),
+            "step": it.get("step"),
+            "cq": it.get("cq"),
+            "handoff": it.get("handoff"),
+        }
+        b64 = base64.b64encode(
+            json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
+        ).decode("ascii")
+        tags = it.get("tags") or []
+        tag_html = "".join(f'<span class="tag">{html.escape(t)}</span>' for t in tags)
+        ren = it.get("render") or ""
+        cards.append(
+            f'<button type="button" class="showcase-card" data-showcase-b64="{b64}" '
+            f'data-tags="{html.escape(",".join(tags))}">'
+            f'<img src="{html.escape(_img_url(ren))}" alt="{html.escape(it.get("title") or "")}" loading="lazy">'
+            f'<div class="sc-body"><h3>{html.escape(it.get("title") or "")}</h3>'
+            f'<p>{html.escape(it.get("blurb") or "")}</p>'
+            f'<div class="tag-row">{tag_html}</div></div></button>'
+        )
+    return "".join(cards) if cards else '<p class="note">No showcase assets found.</p>'
+
+
+def _enrich_journey_episode(ep: dict) -> dict:
+    """Attach real host handoff evidence to an episode (fail-open, never raises).
+
+    Reads the episode's *.handoff.json (explicit `handoff` field, else derived from the STL path)
+    and surfaces the host-measured bounding box, the feature names, and a short token prefix. The
+    Plan stream and Ship panel then show honest, host-derived numbers instead of static text.
+    """
+    try:
+        rel = ep.get("handoff")
+        if not rel:
+            stl = ep.get("stl") or ""
+            if stl.endswith(".stl"):
+                rel = stl[:-4] + ".handoff.json"
+        if not rel:
+            return ep
+        p = Path(rel)
+        if not p.is_absolute():
+            p = ROOT / rel
+        if not p.is_file():
+            return ep
+        data = json.loads(p.read_text(encoding="utf-8"))
+        bb = data.get("measured_bbox") or {}
+        w, l, h = bb.get("width"), bb.get("length"), bb.get("height")
+        bbox_str = None
+        if all(isinstance(v, (int, float)) for v in (w, l, h)):
+            bbox_str = f"{round(w)} \u00d7 {round(l)} \u00d7 {round(h)} mm"
+        feats = [f.get("name") for f in (data.get("features") or []) if f.get("name")]
+        token = data.get("verification_token") or ""
+        token_prefix = token[:10] if token else ""
+
+        # Rebuild plan_lines with the measured bbox line (replace any existing bbox: line).
+        lines = list(ep.get("plan_lines") or [])
+        if bbox_str:
+            replaced = False
+            for i, ln in enumerate(lines):
+                if isinstance(ln, str) and ln.strip().lower().startswith("bbox:"):
+                    lines[i] = f"measured_bbox: {bbox_str}"
+                    replaced = True
+                    break
+            if not replaced:
+                # insert before the status line if present, else append
+                idx = next((i for i, ln in enumerate(lines)
+                            if isinstance(ln, str) and ln.strip().lower().startswith("status:")), len(lines))
+                lines.insert(idx, f"measured_bbox: {bbox_str}")
+
+        ep = dict(ep)
+        ep["plan_lines"] = lines
+        ep["evidence"] = {
+            "bbox": bbox_str or "",
+            "features": feats,
+            "token": token_prefix,
+        }
+    except Exception as e:  # fail-open: a bad/missing handoff must never break the page
+        print(f"[ui] journey episode enrich failed for {ep.get('id')}: {e}", flush=True)
+    return ep
+
+
+def _home() -> bytes:
+    """Journey v10 scroll-story: Write → Plan → Build → Verify → Handoff.
+
+    The real solid is hidden until the Handoff reveal (wireframe → solid, like the real
+    post-generation reveal). Each step surfaces a genuine differentiator; no download buttons.
+    """
+    ep_path = UI_DIR / "journey_episodes.json"
+    episodes = []
+    try:
+        if ep_path.is_file():
+            episodes = json.loads(ep_path.read_text(encoding="utf-8"))
+    except Exception:
+        episodes = []
+    episodes = [_enrich_journey_episode(ep) for ep in episodes]
+    ep_json_raw = json.dumps(episodes)
+    first_label = episodes[0].get("id") if episodes else "impeller"
+
+    rail_items = [
+        ("write", "01", "Write"),
+        ("plan", "02", "Plan"),
+        ("build", "03", "Build"),
+        ("verify", "04", "Verify"),
+        ("handoff", "05", "Handoff"),
+    ]
+    rail = "".join(
+        f'<button type="button" class="jv-rail-item" data-step-nav="{cid}">'
+        f'<span class="jv-rail-num">{num}</span><span class="jv-rail-lab">{title}</span></button>'
+        for cid, num, title in rail_items
+    )
+
+    composer_html = (
+        '<div id="jv-composer" class="nano-composer">'
+        '<div class="nano-composer-glow"></div>'
+        '<label class="nano-label">Describe a part — add a reference image if you have one</label>'
+        '<textarea id="jv-input" class="nano-input" rows="3" placeholder="I need…" autocomplete="off"></textarea>'
+        '<span id="jv-image-chip" class="jv-image-chip"></span>'
+        '<div class="nano-bar">'
+        '<button type="button" id="jv-attach" class="jv-attach" aria-label="Attach reference image">'
+        '<span class="jv-attach-icon">&#128206;</span></button>'
+        '<input type="file" id="jv-image" accept="image/*" hidden>'
+        '<span class="nano-hint">It sends itself…</span>'
+        '<button type="button" id="jv-enter" class="nano-enter" aria-label="Send">Enter <span>↵</span></button>'
+        '</div></div>'
+        '<div id="jv-chip" class="write-chip"></div>'
+    )
+    plan_html = (
+        '<div class="jv-plan-panel">'
+        '<div class="jv-plan-head">GeometryPlan <span class="jv-plan-live">live</span></div>'
+        '<div id="jv-plan-stream" class="jv-plan-stream" aria-live="polite"></div>'
+        '</div>'
+    )
+    build_html = (
+        '<div id="jv-build-chamber" class="jv-build-chamber" aria-hidden="true">'
+        '<div class="jv-chamber-core"></div>'
+        '<div class="jv-chamber-scan"></div>'
+        '<div class="jv-chamber-label">host kernel · building</div>'
+        '<div class="jv-chamber-lock">SEALED</div>'
+        '</div>'
+    )
+    verify_html = (
+        '<ul id="jv-seals" class="jv-seals"></ul>'
+        '<div id="jv-token" class="jv-token"><span class="jv-token-dot"></span>'
+        ' Geometry OK · proof token minted</div>'
+    )
+    handoff_html = (
+        '<div id="jv-artifact" class="jv-artifact">'
+        '<div class="jv-artifact-tabs">'
+        '<button type="button" data-facet="model" class="is-active">3D</button>'
+        '<button type="button" data-facet="render">Render</button>'
+        '<button type="button" data-facet="code">Code</button>'
+        '</div>'
+        '<div class="jv-artifact-body">'
+        '<div class="jv-artifact-panel is-active" data-panel="model">'
+        '<div id="jv-art-stage" class="jv-art-stage stl-viewer-host"></div>'
+        '<div id="jv-wire-toggle" class="jv-wire-toggle">'
+        '<button type="button" data-wire="wire">Wireframe</button>'
+        '<button type="button" data-wire="solid" class="is-active">Solid</button>'
+        '</div></div>'
+        '<div class="jv-artifact-panel" data-panel="render"><img id="jv-art-img" alt="Host render"></div>'
+        '<div class="jv-artifact-panel" data-panel="code"><pre id="jv-art-code" class="jv-art-code"></pre></div>'
+        '</div>'
+        '<p id="jv-art-evidence" class="jv-art-evidence"></p>'
+        '<p class="jv-art-release">Geometry OK · <b>you</b> release the product.</p>'
+        '</div>'
+    )
+
+    steps = [
+        ("write", "01", "Write", "Say it in a sentence.",
+         "Plain words plus an optional reference image — no CAD seat, no toolbars, no learning curve.",
+         composer_html),
+        ("plan", "02", "Plan", "It drafts a plan — it can’t trust itself.",
+         "An AI reasoner proposes a structured GeometryPlan, then hands it to the host to judge. "
+         "The proposer never grades its own geometry.",
+         plan_html),
+        ("build", "03", "Build", "The host builds it — sealed.",
+         "A deterministic kernel (CadQuery · OCP) forges the solid in a sealed chamber. "
+         "Repeatable geometry, never a lucky render.",
+         build_html),
+        ("verify", "04", "Verify", "Proven, or it fails loudly.",
+         "Watertight · one body · clean mates · right size — one fixed battery on every solid, "
+         "then an unforgeable proof token. No token, no pass.",
+         verify_html),
+        ("handoff", "05", "Handoff", "Manufacturing-ready. Revealed.",
+         "Take the proven solid as STL, STEP and CadQuery — real files to make it real. "
+         "A human gives the final release.",
+         handoff_html),
+    ]
+
+    sections = []
+    for cid, num, title, lead, why, out in steps:
+        sections.append(
+            f'<section class="jv-step" id="jv-step-{cid}" data-step="{cid}">'
+            f'<div class="jv-step-inner">'
+            f'<p class="jv-eyebrow">STEP {num} · {title.upper()}</p>'
+            f'<h2 class="jv-title">{title}</h2>'
+            f'<p class="jv-lead">{lead}</p>'
+            f'<p class="jv-why">{why}</p>'
+            f'<div class="jv-output">{out}</div>'
+            f'</div></section>'
+        )
+    steps_html = "\n  ".join(sections)
+
+    body = (
+        '\n<div id="journey-root" class="journey journey-v10">\n'
+        f'  <script type="application/json" id="journey-episodes-data">{ep_json_raw}</script>\n'
+        '  <header class="jv-hero">\n'
+        '    <span class="jv-hero-swap" id="jv-hero-swap" aria-hidden="true"></span>\n'
+        '    <p class="jv-hero-line">Make it solid.</p>\n'
+        '    <p class="jv-hero-sub">From one sentence to a host-verified, manufacturable solid.'
+        ' Watch a single part built under oath.</p>\n'
+        '    <p class="jv-scrollhint" id="jv-scrollhint">Begin</p>\n'
+        f'    <p class="jv-episode-tag">this part · <span id="jv-episode-label">{first_label}</span></p>\n'
+        '  </header>\n'
+        f'  <nav class="jv-rail" aria-label="Journey steps">{rail}</nav>\n'
+        f'  {steps_html}\n'
+        '  <footer class="jv-close">\n'
+        '    <p class="jv-close-line">Language in. A host-verified solid out.</p>\n'
+        '    <p class="jv-close-sub">Return to the top to watch another part take shape.</p>\n'
+        '  </footer>\n'
+        '</div>\n'
+    )
+    return _page(body, full=True, title="ForgeCAD — Make it solid.",
+                 mode="product", viewer=True)
+
+def _studio_page() -> bytes:
+    """Get Started — calm create surface."""
+    body = """
+<div class="studio-wrap studio-calm">
+  <h1 class="mkt-promise mkt-promise-sm">Describe it.</h1>
+  <p class="studio-lead">We’ll return host-verified CAD you can download.</p>
+  <div class="studio-card">
+    <form method="POST" action="/clarify" enctype="multipart/form-data">
+      <textarea id="studio-prompt" name="prompt" rows="5"
+        placeholder="e.g. centrifugal compressor impeller with seven blades"></textarea>
+      <div class="studio-examples">
+        <button type="button" data-example="design a centrifugal compressor impeller">Impeller</button>
+        <button type="button" data-example="design a mug with handle, 100mm tall">Mug</button>
+        <button type="button" data-example="design a mounting flange with lofted neck">Flange</button>
+        <button type="button" data-example="design a simple bicycle frame assembly">Bicycle</button>
+      </div>
+      <div class="studio-row" style="margin-top:20px">
+        <div class="studio-field">
+          <label class="muted">Reference image (optional)</label>
+          <input type="file" name="image" accept="image/*">
+        </div>
+        <button type="submit" class="btn-primary">Design</button>
+      </div>
+      <details class="advanced-box">
+        <summary>Advanced</summary>
+        <p class="note">Durable Temporal runs are optional and configured on the next step (default off).</p>
+      </details>
+    </form>
   </div>
-  <div class="caps">{cards}</div>
-</section>
+</div>
 """
-    return _page(body, title="ForgeCAD — Design")
+    return _console_shell(body, active="new", title="ForgeCAD — New design")
+
+
+def _result_page(run_id: str = None) -> bytes:
+    """User-facing outcome theater."""
+    rid = (run_id or "").strip()
+    body = f"""
+{_stage_strip("rlm")}
+<div id="result-root" data-run-id="{html.escape(rid)}" data-terminal="0">
+  <div class="result-theater">
+    <div class="result-main">
+      <div class="viewer-toolbar" id="result-toolbar">
+        <button type="button" data-mode="solid" class="active">Solid</button>
+        <button type="button" data-mode="wireframe">Wireframe</button>
+        <button type="button" data-mode="xray">X-ray</button>
+      </div>
+      <div id="result-stl" class="stl-viewer-host" data-mode="solid">
+        <div class="stl-viewer-loading">3D appears when STL is ready. Multi-view previews stream below.</div>
+      </div>
+      <img id="result-preview-img" alt="Latest preview" style="display:none;width:100%;max-height:320px;object-fit:contain;background:#0a0d12">
+      <div class="preview-strip" id="result-strip" data-gallery></div>
+    </div>
+    <div class="result-side">
+      <div class="card result-status-card">
+        <h2>Status</h2>
+        <div id="result-badge" class="product-badge warn"><span class="pb-dot"></span> Starting…</div>
+        <p class="note" id="result-phase">Connecting to run…</p>
+        <div class="download-row" id="result-downloads"></div>
+        <p style="margin-top:18px">
+          <a class="btn" id="result-eng-link" href="/run_detail?run_id={html.escape(rid)}">Full trace &amp; agent steps →</a>
+          <a class="btn" href="/review">Review queue</a>
+        </p>
+        <p class="note" style="margin-top:12px">Geometry OK means host verify PASS + token.
+        Product PASS still needs human Approve.</p>
+      </div>
+      <div class="card">
+        <h3>Product badges</h3>
+        <div class="product-badge ok"><span class="pb-dot"></span> Geometry OK</div>
+        <div class="product-badge warn"><span class="pb-dot"></span> Needs human review</div>
+        <div class="product-badge pass"><span class="pb-dot"></span> PASS (human approved)</div>
+        <div class="product-badge fail"><span class="pb-dot"></span> Geometry FAIL</div>
+      </div>
+    </div>
+  </div>
+</div>
+"""
+    return _console_shell(body, active="runs", title="ForgeCAD — Run", wide=True, viewer=True)
+
+
+def _lab_home() -> bytes:
+    body = """
+<div class="lab-banner">Engineering Lab — full technical surface for presentations (Temporal, traces, review, benchmarks).</div>
+<h1>Engineering Lab</h1>
+<p class="note">Everything the product surface hides: concurrent board, Temporal health, deep steps, HMAC review, honest MVP gates.</p>
+<div class="caps" style="margin-top:24px">
+  <a class="cap" href="/board" style="text-decoration:none;color:inherit">
+    <div class="cap-icon">LIVE</div><h3>Multi-run board</h3>
+    <p>Concurrent jobs + host tool timeline (BVR, joints, validate).</p>
+  </a>
+  <a class="cap" href="/temporal" style="text-decoration:none;color:inherit">
+    <div class="cap-icon">TEMPORAL</div><h3>Durable orchestration</h3>
+    <p>Coarse stages + health honesty. Prefer direct mode for demos.</p>
+  </a>
+  <a class="cap" href="/review" style="text-decoration:none;color:inherit">
+    <div class="cap-icon">REVIEW</div><h3>Human PASS</h3>
+    <p>Approve only after STL + multi-view + report.</p>
+  </a>
+  <a class="cap" href="/benchmark" style="text-decoration:none;color:inherit">
+    <div class="cap-icon">BENCH</div><h3>Capability</h3>
+    <p>Exports first; MVP log gates second — be honest.</p>
+  </a>
+  <a class="cap" href="/runs" style="text-decoration:none;color:inherit">
+    <div class="cap-icon">TRACE</div><h3>History</h3>
+    <p>Plans, CadQuery scripts, ingested events.</p>
+  </a>
+  <a class="cap" href="/studio" style="text-decoration:none;color:inherit">
+    <div class="cap-icon">STUDIO</div><h3>Start a run</h3>
+    <p>Back to the clean product create flow.</p>
+  </a>
+</div>
+"""
+    return _page(body, wide=True, title="ForgeCAD — Lab", mode="lab")
 
 
 def _clarify_page(prompt: str, image_path: str, questions: list) -> bytes:
@@ -1126,21 +1859,37 @@ def _clarify_page(prompt: str, image_path: str, questions: list) -> bytes:
              " <span class='note'>(temporalio not installed — will run directly)</span>")
     # Default OFF — stale workers fail durable runs immediately (create_run not registered).
     tchecked = ""
-    return _page(f"""
-<h1>Clarify, then run</h1>
-<p><b>Prompt:</b> {html.escape(prompt)}</p>{img_note}
-<form method="POST" action="/run">
-  <input type="hidden" name="prompt" value="{html.escape(prompt)}">
-  <input type="hidden" name="image_path" value="{html.escape(image_path or '')}">
-  <input type="hidden" name="n" value="{len(questions)}">
-  {qrows}
-  <label><input type="checkbox" name="use_temporal" value="1"{tchecked}> Advanced: durable Temporal run
-    {_info("Leave OFF for normal demos (direct RLM — recommended). Only enable if Temporal is "
-           "healthy AND the worker was restarted after code updates. Otherwise use direct mode.")}
-    {tnote}</label>
-  <button type="submit">Run pipeline &#9654;</button>
-</form>
-<p class="note"><a href="/board">Live board</a> · <a href="/status">focused live</a></p>""")
+    return _console_shell(f"""
+<div class="clarify-wrap">
+  <div class="hero-kicker">Clarify</div>
+  <h1>A few details, then we design</h1>
+  <p class="studio-lead"><b>Prompt:</b> {html.escape(prompt)}</p>
+  {img_note}
+  <div class="studio-card">
+  <form method="POST" action="/run">
+    <input type="hidden" name="prompt" value="{html.escape(prompt)}">
+    <input type="hidden" name="image_path" value="{html.escape(image_path or '')}">
+    <input type="hidden" name="n" value="{len(questions)}">
+    {qrows}
+    <details class="advanced-box">
+      <summary>Advanced: durable Temporal run</summary>
+      <label class="inline">
+        <input type="checkbox" name="use_temporal" value="1"{tchecked}>
+        <span>Use Temporal (leave OFF for normal demos). Only enable if Lab Temporal is healthy
+        and the worker was restarted after code updates.{tnote}</span>
+      </label>
+    </details>
+    <div class="studio-row" style="margin-top:18px">
+      <button type="submit" class="btn-primary">Design &#9654;</button>
+      <a class="btn" href="/studio">Back</a>
+    </div>
+  </form>
+  </div>
+  <p class="note" style="margin-top:16px">
+    <a href="/result">Result theater</a> · <a href="/board">Engineering Live board</a>
+  </p>
+</div>
+""", active="new", title="ForgeCAD — Clarify")
 
 
 def _final_panel(result):
@@ -1792,6 +2541,31 @@ def _status_payload(run_id: str = None) -> dict:
                     f"Open <a href='/review'>Review</a> for product PASS.</p></div>"
                 )
 
+    # Product result theater helpers — first STL/STEP under this run
+    stl_url = None
+    export_links = []
+    if rid:
+        try:
+            exp_dir = EXPORTS / rid
+            if exp_dir.is_dir():
+                stls = sorted(exp_dir.glob("*.stl"), key=lambda p: p.stat().st_mtime, reverse=True)
+                for p in stls[:1]:
+                    rel = str(p.relative_to(ROOT))
+                    stl_url = _asset_url(rel)
+                for p in sorted(exp_dir.iterdir(), key=lambda q: q.stat().st_mtime, reverse=True):
+                    if p.suffix.lower() in (".stl", ".step", ".py", ".json") and p.is_file():
+                        if p.name.startswith("."):
+                            continue
+                        export_links.append({
+                            "name": p.name,
+                            "download": _dl_url(str(p.relative_to(ROOT))),
+                            "url": _asset_url(str(p.relative_to(ROOT))) if p.suffix.lower() == ".stl" else _dl_url(str(p.relative_to(ROOT))),
+                        })
+                        if len(export_links) >= 8:
+                            break
+        except Exception:
+            pass
+
     return {
         "status": live_status,
         "prompt": st.get("prompt"),
@@ -1822,6 +2596,8 @@ def _status_payload(run_id: str = None) -> dict:
         "phase": phase,
         "last_tool": last_tool,
         "artifact_age_s": age_s,
+        "stl_url": stl_url,
+        "export_links": export_links,
         "artifact_hint": (
             "Live: logs/ + renders/<run_id>/ + Board timeline. "
             "STL/STEP under exports/<run_id>/ after Geometry PASS or salvage. "
@@ -1924,7 +2700,7 @@ document.querySelectorAll('.tab-btn').forEach(function(btn){{
 }});
 </script>
 """
-    return _page(body, wide=True, title="ForgeCAD — This run")
+    return _console_shell(body, active="runs", title="ForgeCAD — Run", wide=True, viewer=True)
 
 
 def _review_page(run_key: str = None, msg: str = "") -> bytes:
@@ -1943,7 +2719,7 @@ def _review_page(run_key: str = None, msg: str = "") -> bytes:
                 "<p class='note'>No review packages yet. Finish a run — Geometry OK artifacts "
                 "land here for Approve/Reject. Product PASS only after Approve.</p>"
                 "<p><a href='/'>New run</a></p>")
-        return _page(body, title="ForgeCAD — Review")
+        return _console_shell(body, active="review", title="ForgeCAD — Review")
 
     cards = []
     for pkg in packages:
@@ -1992,7 +2768,7 @@ def _review_page(run_key: str = None, msg: str = "") -> bytes:
             "STL and multi-view renders. Fidelity is non-blocking for geometry tokens but "
             "blocks auto-certified product PASS.</p>"
             + "".join(cards))
-    return _page(body, wide=True, title="ForgeCAD — Review")
+    return _console_shell(body, active="review", title="ForgeCAD — Review", wide=True)
 
 
 def _benchmark_page() -> bytes:
@@ -2112,15 +2888,38 @@ python scripts/run_benchmark.py --dry-run
 </div>
 <p class="note"><a href="/">← home</a> · <a href="/review">human review</a></p>
 """
-    return _page(body, title="ForgeCAD — Benchmark")
+    return _console_shell(body, active="benchmark", title="ForgeCAD — Benchmark")
 
 
 def _gallery_page(run: str = None) -> bytes:
-    """Dedicated full-render gallery (all images, lightbox). Always folder-scoped."""
+    """Product gallery: curated showcase by default; ?run= for lab full dumps."""
     run = (run or "").strip()
+    # Default product surface — curated investor showcase
+    if run in ("", "showcase", "product", "work"):
+        items = _load_showcase()
+        body = f"""
+<div class="mkt-section mkt-work-page">
+  <p class="mkt-eyebrow">Work</p>
+  <h1 class="mkt-h2">Real exports</h1>
+  <p class="mkt-caption">Host-verified solids from this workspace. Click for solid / wireframe.</p>
+  <div class="filter-row">
+    <button type="button" class="active" data-filter="all">All</button>
+    <button type="button" data-filter="single_solid">Single solid</button>
+    <button type="button" data-filter="assembly">Assembly</button>
+    <button type="button" data-filter="custom">Custom</button>
+    <button type="button" data-filter="joints">Joints</button>
+  </div>
+  <div class="work-grid">{_showcase_cards_html(items)}</div>
+  <p class="mkt-caption" style="margin-top:28px">
+    <a href="/studio">Start</a> · <a href="/gallery?run=current">Lab renders</a>
+  </p>
+</div>
+"""
+        return _console_shell(body, active="gallery", title="ForgeCAD — Gallery", wide=True, viewer=True)
+
     paths = []
     title = "Render gallery"
-    if run in ("", "current", "live", "latest"):
+    if run in ("current", "live", "latest"):
         rid = _resolve_focus_run_id(None)
         paths = _renders_for_run(run_id=rid) if rid else []
         title = f"Gallery — {rid or 'no focused run'}"
@@ -2129,7 +2928,6 @@ def _gallery_page(run: str = None) -> bytes:
         paths = _all_run_renders(run_label=run)
         title = f"Gallery — {run}"
 
-    # List available run folders
     folders = []
     try:
         folders = sorted(
@@ -2156,15 +2954,17 @@ def _gallery_page(run: str = None) -> bytes:
         grid = f'<div class="gallery-grid" data-gallery>{"".join(cells)}</div>'
 
     body = f"""
+<div class="lab-banner">Lab gallery — full per-run PNG dump</div>
 <h1>{html.escape(title)}</h1>
 <p class="note">{len(paths)} image(s) · click any to open lightbox (← → Esc)</p>
 <div class="card" style="margin-bottom:16px">
-  <p class="note" style="margin:0"><b>Runs:</b> <a href="/gallery?run=current">current</a> · {folder_links}</p>
+  <p class="note" style="margin:0"><b>Runs:</b>
+  <a href="/gallery">showcase</a> · <a href="/gallery?run=current">current</a> · {folder_links}</p>
 </div>
 {grid}
-<p class="note" style="margin-top:16px"><a href="/board">← live board</a> · <a href="/status">focused live</a> · <a href="/runs">history</a></p>
+<p class="note" style="margin-top:16px"><a href="/board">← live board</a> · <a href="/status">focused live</a></p>
 """
-    return _page(body, wide=True, title="ForgeCAD — Gallery")
+    return _console_shell(body, active="gallery", title="ForgeCAD — Gallery", wide=True)
 
 
 def _board_page() -> bytes:
@@ -2206,7 +3006,7 @@ Click a row for the tool timeline (what the RLM called via host MCP). Soft multi
 window.__FORGECAD_BOARD__ = true;
 </script>
 """
-    return _page(body, wide=True, title="ForgeCAD — Live board")
+    return _console_shell(body, active="board", title="ForgeCAD — Live board", wide=True)
 
 
 # ----------------------------------------------------------------- run drivers
@@ -2239,7 +3039,7 @@ def _runs_page() -> bytes:
                    f"<td>{html.escape(str(r.get('num_build_iterations') or 0))}</td>"
                    f"<td>{toks}</td></tr>")
     out.append("</table></div>")
-    return _page("\n".join(out))
+    return _console_shell("\n".join(out), active="runs", title="ForgeCAD — Runs")
 
 
 def _run_detail_page(run_id) -> bytes:
@@ -2309,17 +3109,14 @@ def _run_detail_page(run_id) -> bytes:
              "forgecad.handoff.v1 JSON (every operation, parameter or custom code, pattern, and the "
              "EXACT resolved placement from the kernel build trace, plus the verification token) and "
              "a runnable CadQuery .py. The STEP export is the exact B-rep handoff.") + "</h2>")
-    b.append("<p>"
-             f"<a href='/handoff?run_id={rid}'>&#11015; Download .handoff.json</a> &nbsp; "
-             f"<a href='/cqscript?run_id={rid}'>&#11015; Download .py (CadQuery)</a>"
-             "</p>")
-    if hjson and str(hjson).strip():
-        b.append("<details><summary>handoff JSON (forgecad.handoff.v1)</summary><pre class='box'>"
-                 + html.escape(str(hjson)[:40000]) + "</pre></details>")
-    if code and str(code).strip():
-        b.append("<details open><summary>CadQuery script</summary><pre class='box'>"
-                 + html.escape(str(code)[:40000]) + "</pre></details>")
-    else:
+    b.append("<p class='file-view-row'>"
+             f"<button type='button' class='btn cns-view-file' data-file-url='/cqscript?run_id={rid}' "
+             f"data-file-name='{html.escape(str(run.get('title') or rid))}.cq.py'>View CadQuery (.py)</button> "
+             f"<button type='button' class='btn cns-view-file' data-file-url='/handoff?run_id={rid}' "
+             f"data-file-name='{html.escape(str(run.get('title') or rid))}.handoff.json'>View handoff (.json)</button>"
+             "</p>"
+             "<p class='note'>Opens a preview — copy or download from there. Nothing downloads on a stray click.</p>")
+    if not (code and str(code).strip()):
         b.append("<p class='note'>No CadQuery script stored for this run "
                  "(the .handoff.json above can still be generated on demand).</p>")
 
@@ -2353,35 +3150,15 @@ def _run_detail_page(run_id) -> bytes:
                      f"<td>{'minted' if e.get('token_minted') else '-'}</td><td>{thumb}</td></tr>")
         b.append("</table></div>")
 
-    # ---- 6. Tool-call timeline (RLM under the hood) -------------------------
-    tool_rows = []
-    for s in steps:
-        for t in (s.get("tools") or []):
-            verdict = s.get("verdict") if str(t).endswith("build_verify_render") else None
-            tool_rows.append((s.get("step"), s.get("ts"), t, verdict,
-                              s.get("llm_ms"), s.get("exec_ms")))
-    if tool_rows:
-        b.append("<h2>Tool-call timeline " + _info("Every MCP tool the RLM called, in order — which "
-                 "tool, when, the verdict (for build/verify), and how long the LLM and the tool took. "
-                 "This is the agent's behaviour under the hood.") + "</h2><div class='tablewrap'><table>"
-                 "<tr><th>step</th><th>time</th><th>tool</th><th>verdict</th><th>llm ms</th>"
-                 "<th>exec ms</th></tr>")
-        for step, ts, tool, verdict, llm_ms, exec_ms in tool_rows:
-            b.append(f"<tr><td>{html.escape(str(step))}</td>"
-                     f"<td>{html.escape(str(ts or '')[11:19])}</td>"
-                     f"<td>{html.escape(str(tool))}</td>"
-                     f"<td>{html.escape(str(verdict or '-'))}</td>"
-                     f"<td>{html.escape(str(llm_ms if llm_ms is not None else '-'))}</td>"
-                     f"<td>{html.escape(str(exec_ms if exec_ms is not None else '-'))}</td></tr>")
-        b.append("</table></div>")
-
-    # ---- 7. Inner steps — full code + output + tokens + latency -------------
+    # ---- 6. Inner steps — full code + output + tokens + latency -------------
     if steps:
-        b.append("<h2>Inner steps &mdash; full code, output, tokens, latency " + _info("The RLM's "
+        b.append("<h2>Agent &mdash; step-by-step reasoning &amp; actions " + _info("The RLM's "
                  "complete per-step working: the exact code it generated (its decision/action, "
                  "including any CadQuery and its reasoning written as comments) and the response that "
-                 "came back, with tokens and timing. Captured from the run log, not Temporal.")
-                 + "</h2>")
+                 "came back, with tokens and timing. Captured from the run log.")
+                 + "</h2>"
+                 "<p class='note'>The exact code and comments the agent wrote each step — for this "
+                 "code-RLM, its reasoning <b>is</b> the code it writes.</p>")
         for s in steps:
             st_tok = (s.get("prompt_tokens") or 0) + (s.get("completion_tokens") or 0)
             tools = ", ".join(s.get("tools") or []) or "-"
@@ -2426,7 +3203,7 @@ def _run_detail_page(run_id) -> bytes:
 
     # link to gallery for this run if we can infer a folder
     b.append("<p><a href='/runs'>&larr; all runs</a> · <a href='/gallery'>gallery</a></p>")
-    return _page("\n".join(b), title="ForgeCAD — Run detail")
+    return _console_shell("\n".join(b), active="runs", title="ForgeCAD — Run detail")
 
 
 def _analytics_page() -> bytes:
@@ -2440,7 +3217,7 @@ def _analytics_page() -> bytes:
     badges = (f"<span class='badge on'>accepted {s.get('accepted')}</span> "
               f"<span class='badge off'>besteffort {s.get('besteffort')}</span> "
               f"<span class='badge off'>accepted_rate {s.get('accepted_rate')}</span>")
-    return _page(f"<h1>Analytics</h1><p>{badges}</p><pre class='box'>" + html.escape(rep) + "</pre>")
+    return _console_shell(f"<h1>Analytics</h1><p>{badges}</p><pre class='box'>" + html.escape(rep) + "</pre>", active="board", title="ForgeCAD — Analytics")
 
 
 def _temporal_page(msg: str = "") -> bytes:
@@ -2504,7 +3281,7 @@ def _temporal_page(msg: str = "") -> bytes:
         body += "<div class='section-card'><h2>worker log (tail)</h2><pre class='box'>" + html.escape(wt) + "</pre></div>"
     if stlog:
         body += "<div class='section-card'><h2>server log (tail)</h2><pre class='box'>" + html.escape(stlog) + "</pre></div>"
-    return _page(body, title="ForgeCAD — Temporal")
+    return _console_shell(body, active="temporal", title="ForgeCAD — Durability")
 
 
 def _register_review_from_result(prompt, result, error=None, start_ts=None, run_id=None):
@@ -3205,9 +3982,32 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _login_and_redirect(self, username, nxt="/studio"):
+        """Create a session for an OAuth/demo identity, set the cookie, and 302 to the dashboard."""
+        try:
+            user = _oauth_user(username)
+            token = auth_store.create_session(user) if auth_store else None
+        except Exception as e:
+            print(f"[oauth] session create failed: {e}", flush=True)
+            token = None
+        if not token:
+            self._send(_page(_login_page_body("Could not start a session — please try again."),
+                             title="ForgeCAD — Log in", mode="product"))
+            return
+        self.send_response(302)
+        self.send_header("Location", nxt or "/studio")
+        self.send_header("Set-Cookie",
+                         f"{COOKIE_SESSION}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={72*3600}")
+        self.send_header("Set-Cookie", f"{COOKIE_OAUTH_STATE}=; Path=/; Max-Age=0")
+        self.end_headers()
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
+        try:
+            _TLS.user = _current_user(self)
+        except Exception:
+            _TLS.user = None
         if parsed.path.startswith("/static/"):
             # Serve only under ui/static (path traversal rejected by _safe_serve)
             name = parsed.path[len("/static/"):].lstrip("/")
@@ -3313,11 +4113,121 @@ class Handler(BaseHTTPRequestHandler):
             _safe_serve(self, (qs.get("path") or [""])[0], RENDERS)
         elif parsed.path == "/download":
             _safe_serve(self, (qs.get("path") or [""])[0], EXPORTS, attachment=True)
+        elif parsed.path == "/asset":
+            # Inline-serve exports or renders (STL viewer needs non-attachment).
+            raw = (qs.get("path") or [""])[0]
+            rel = urllib.parse.unquote(raw or "").lstrip("/")
+            if rel.startswith("exports/"):
+                _safe_serve(self, rel, EXPORTS, attachment=False)
+            elif rel.startswith("renders/"):
+                _safe_serve(self, rel, RENDERS, attachment=False)
+            else:
+                self._send(_page("<p class='err'>asset path must be under exports/ or renders/</p>",
+                                 mode="product"), code=400)
+        elif parsed.path == "/api/showcase":
+            self._send(json.dumps(_load_showcase()).encode("utf-8"),
+                       content_type="application/json; charset=utf-8")
+        elif parsed.path in ("/studio", "/design"):
+            self._send(_studio_page())
+        elif parsed.path in ("/work",):
+            self._send(_gallery_page("showcase"))
+        elif parsed.path == "/result":
+            self._send(_result_page((qs.get("run") or [None])[0]))
+        elif parsed.path in ("/lab", "/lab/"):
+            self.send_response(302)
+            self.send_header("Location", "/home")
+            self.end_headers()
+            return
+        elif parsed.path == "/lab/board":
+            self._send(_board_page())
+        elif parsed.path == "/lab/status":
+            self._send(_status_page(run_id=(qs.get("run") or [None])[0]))
+        elif parsed.path == "/lab/review":
+            self._send(_review_page((qs.get("run") or [""])[0] or None))
+        elif parsed.path == "/lab/runs":
+            self._send(_runs_page())
+        elif parsed.path == "/lab/temporal":
+            self._send(_temporal_page())
+        elif parsed.path == "/lab/benchmark":
+            self._send(_benchmark_page())
+        elif parsed.path == "/lab/analytics":
+            self._send(_analytics_page())
+        elif parsed.path == "/lab/gallery":
+            self._send(_gallery_page((qs.get("run") or ["current"])[0]))
         elif parsed.path == "/board":
             self._send(_board_page())
+        elif parsed.path == "/memory":
+            self._send(_memory_page(object_key=(qs.get("object_key") or [None])[0]))
+        elif parsed.path == "/api/structure/graph":
+            try:
+                import structure_store as _ss
+                payload = _ss.graph_payload(object_key_filter=(qs.get("object_key") or [None])[0])
+                self._send(json.dumps(payload, default=str).encode("utf-8"),
+                           content_type="application/json; charset=utf-8")
+            except Exception as e:
+                self._send(json.dumps({"ok": False, "error": str(e)}).encode("utf-8"),
+                           code=500, content_type="application/json; charset=utf-8")
+        elif parsed.path == "/api/structure/learning":
+            try:
+                import structure_store as _ss
+                self._send(json.dumps(_ss.learning_report(), default=str).encode("utf-8"),
+                           content_type="application/json; charset=utf-8")
+            except Exception as e:
+                self._send(json.dumps({"ok": False, "error": str(e)}).encode("utf-8"),
+                           code=500, content_type="application/json; charset=utf-8")
+        elif parsed.path == "/api/structure/summary":
+            try:
+                import structure_store as _ss
+                self._send(json.dumps(_ss.summary(), default=str).encode("utf-8"),
+                           content_type="application/json; charset=utf-8")
+            except Exception as e:
+                self._send(json.dumps({"ok": False, "error": str(e)}).encode("utf-8"),
+                           code=500, content_type="application/json; charset=utf-8")
         elif parsed.path == "/login":
-            self._send(_page(auth_pages.login_body() if auth_pages else "<p>auth pages missing</p>",
-                             title="ForgeCAD — Login"))
+            u = _current_user(self)
+            if u and u.get("auth"):
+                self.send_response(302)
+                self.send_header("Location", "/studio")
+                self.end_headers()
+                return
+            self._send(_page(_login_page_body(), title="ForgeCAD — Log in", mode="product"))
+        elif parsed.path == "/auth/google/login":
+            if not _oauth_enabled():
+                # Dev fallback: sign into a demo account so login → dashboard is demonstrable.
+                self._login_and_redirect("guest@forgecad.local", "/studio")
+                return
+            c = _oauth_conf()
+            state = secrets.token_urlsafe(16)
+            auth_url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode({
+                "client_id": c["client_id"],
+                "redirect_uri": _oauth_redirect_uri(self),
+                "response_type": "code",
+                "scope": "openid email profile",
+                "state": state,
+                "access_type": "online",
+                "prompt": "select_account",
+            })
+            self.send_response(302)
+            self.send_header("Location", auth_url)
+            self.send_header("Set-Cookie",
+                             f"{COOKIE_OAUTH_STATE}={state}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600")
+            self.end_headers()
+            return
+        elif parsed.path == "/auth/google/callback":
+            code = (qs.get("code") or [""])[0]
+            state = (qs.get("state") or [""])[0]
+            saved = _parse_cookies(self).get(COOKIE_OAUTH_STATE)
+            if not code or not state or state != saved:
+                self._send(_page(_login_page_body("Sign-in state mismatch — please try again."),
+                                 title="ForgeCAD — Log in", mode="product"))
+                return
+            email = _oauth_exchange_google(code, _oauth_redirect_uri(self))
+            if not email:
+                self._send(_page(_login_page_body("Google sign-in failed — please try again."),
+                                 title="ForgeCAD — Log in", mode="product"))
+                return
+            self._login_and_redirect(email, "/studio")
+            return
         elif parsed.path == "/register":
             if _auth_on():
                 self._send(_page(auth_pages.register_body() if auth_pages else "",
@@ -3338,16 +4248,36 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        elif parsed.path == "/me":
+        elif parsed.path in ("/home", "/me"):
             user = _current_user(self)
             if _auth_on() and user is None:
-                self._send(_page(auth_pages.login_body("Please log in.", "/me") if auth_pages else "",
-                                 title="ForgeCAD — Login"))
+                self._send(_page(_login_page_body("Please log in."), title="ForgeCAD — Log in",
+                                 mode="product"))
             else:
                 uname = (user or {}).get("username") or "default"
                 summary = user_dashboard.user_summary(uname) if user_dashboard else {"username": uname}
-                self._send(_page(auth_pages.me_body(summary) if auth_pages else str(summary),
-                                 wide=True, title="ForgeCAD — My dashboard"))
+                inner = _dashboard_body(summary)
+                self._send(_console_shell(inner, active="home",
+                                          title="ForgeCAD — Dashboard", wide=True))
+        elif parsed.path == "/run":
+            self._send(_result_page((qs.get("run") or [""])[0]))
+        elif parsed.path == "/status":
+            self.send_response(302)
+            self.send_header("Location", "/run" + (("?run=" + urllib.parse.quote((qs.get("run") or [""])[0]))
+                                                   if (qs.get("run") or [""])[0] else ""))
+            self.end_headers()
+            return
+        elif parsed.path == "/result":
+            self.send_response(302)
+            self.send_header("Location", "/run" + (("?run=" + urllib.parse.quote((qs.get("run") or [""])[0]))
+                                                   if (qs.get("run") or [""])[0] else ""))
+            self.end_headers()
+            return
+        elif parsed.path == "/lab":
+            self.send_response(302)
+            self.send_header("Location", "/home")
+            self.end_headers()
+            return
         elif parsed.path == "/api/me":
             user = _current_user(self)
             if _auth_on() and user is None:
@@ -3381,6 +4311,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(_home())
 
     def do_POST(self):
+        try:
+            _TLS.user = _current_user(self)
+        except Exception:
+            _TLS.user = None
         if self.path.startswith("/login"):
             length = int(self.headers.get("Content-Length", 0))
             data = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
@@ -3486,7 +4420,8 @@ class Handler(BaseHTTPRequestHandler):
                 with open(image_path, "wb") as f:
                     f.write(item.file.read(8 * 1024 * 1024))  # cap upload at 8 MB
             if not prompt:
-                self._send(_page("<p class='err'>Please enter a prompt.</p><a href='/'>back</a>"))
+                self._send(_page("<p class='err'>Please enter a prompt.</p><a href='/studio'>back</a>",
+                                 mode="product"))
                 return
             try:
                 config, llm_kwargs, flags = _config()
@@ -3539,7 +4474,7 @@ class Handler(BaseHTTPRequestHandler):
                     use_temporal = False
 
             started_temporal = False
-            run_link = "/board"
+            run_link = "/studio"
             if use_temporal:
                 # Register run before start so Board shows it immediately
                 wid = _start_temporal(prompt, established_qa, image_path)
@@ -3556,8 +4491,8 @@ class Handler(BaseHTTPRequestHandler):
                             print(f"[ui] registry temporal create: {e}", flush=True)
                     _start_watch_thread(prompt, wid, user_id=user_id)
                     started_temporal = True
-                    # Focused Live is run-scoped; board remains multi-job overview
-                    run_link = f"/status?run={urllib.parse.quote(wid)}"
+                    # Product theater by default; lab status remains for engineering detail
+                    run_link = f"/result?run={urllib.parse.quote(wid)}"
             if not started_temporal:
                 if data.get("use_temporal") or os.environ.get("FORGECAD_UI_TEMPORAL") == "1":
                     with _LOCK:
@@ -3568,7 +4503,7 @@ class Handler(BaseHTTPRequestHandler):
                         rec = REGISTRY.create(prompt, user_id=user_id, mode="direct",
                                               reference_image=image_path or None)
                         rid = rec["run_id"]
-                        run_link = f"/status?run={urllib.parse.quote(rid)}"
+                        run_link = f"/result?run={urllib.parse.quote(rid)}"
                     except RuntimeError as e:
                         self._send(_page(f"<p class='err'>{html.escape(str(e))}</p>"))
                         return
@@ -3577,12 +4512,15 @@ class Handler(BaseHTTPRequestHandler):
                     args=(prompt, established_qa, image_path, rid, user_id),
                     daemon=True,
                 ).start()
+            eng = run_link.replace("/result?", "/status?", 1) if run_link.startswith("/result") else "/board"
             self._send(_page(
                 f"<meta http-equiv='refresh' content='1;url={html.escape(run_link)}'>"
-                f"<h1>Started &#9654;</h1><p>Opening focused Live for this run&hellip; "
-                f"(<a href='{html.escape(run_link)}'>{html.escape(run_link)}</a>). "
-                f"Renders and AI steps are scoped to this run_id only — sibling jobs cannot pollute it. "
-                f"<a href='/board'>All jobs board →</a></p>"))
+                f"<div class='studio-wrap'><h1>Designing &#9654;</h1>"
+                f"<p class='studio-lead'>Opening your result theater&hellip; "
+                f"(<a href='{html.escape(run_link)}'>{html.escape(run_link)}</a>).</p>"
+                f"<p class='note'><a href='{html.escape(eng)}'>Engineering live view</a> · "
+                f"<a href='/board'>All jobs board</a></p></div>",
+                title="ForgeCAD — Started", mode="product"))
         else:
             self._send(_home())
 

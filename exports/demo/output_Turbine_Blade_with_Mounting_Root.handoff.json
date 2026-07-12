@@ -1,0 +1,539 @@
+{
+  "schema": "forgecad.handoff.v1",
+  "title": "Turbine Blade with Mounting Root",
+  "assembly_kind": "single_solid",
+  "units": "mm",
+  "placement_exact": true,
+  "measured_bbox": {
+    "width": 60.0,
+    "length": 59.992,
+    "height": 449.9
+  },
+  "verification_token": "12cd6c45f1fd4ff2a78d640f084e7118e4b546d8b8a81f1850560fc959bc943a",
+  "feature_count": 8,
+  "features": [
+    {
+      "id": 1,
+      "name": "mounting_rotor_hub",
+      "part": null,
+      "kind": "contour",
+      "primitive_type": "revolved_profile",
+      "operation": "new",
+      "parameters": {
+        "profile": [
+          [
+            20,
+            0
+          ],
+          [
+            20,
+            40
+          ],
+          [
+            21,
+            43
+          ],
+          [
+            23,
+            46
+          ],
+          [
+            26,
+            48
+          ],
+          [
+            30,
+            50
+          ]
+        ],
+        "end_fillet": 0
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          -50.0
+        ]
+      },
+      "bbox": {
+        "xmin": -30.0,
+        "xmax": 30.0,
+        "ymin": -30.0,
+        "ymax": 30.0,
+        "zmin": -50.0,
+        "zmax": 0.0
+      }
+    },
+    {
+      "id": 2,
+      "name": "turbine_blade",
+      "part": null,
+      "kind": "contour",
+      "primitive_type": "twisted_loft",
+      "operation": "join",
+      "parameters": {
+        "profile": [
+          [
+            -40,
+            0
+          ],
+          [
+            -20,
+            -4
+          ],
+          [
+            0,
+            -5
+          ],
+          [
+            20,
+            -3
+          ],
+          [
+            40,
+            0
+          ],
+          [
+            20,
+            5
+          ],
+          [
+            0,
+            10
+          ],
+          [
+            -20,
+            8
+          ]
+        ],
+        "stations": [
+          [
+            0,
+            0,
+            45,
+            1
+          ],
+          [
+            200,
+            0,
+            27.5,
+            0.75
+          ],
+          [
+            400,
+            0,
+            10,
+            0.5
+          ]
+        ]
+      },
+      "attach": {
+        "to": "mounting_rotor_hub",
+        "at": "top",
+        "my_anchor": "bottom",
+        "offset": [
+          0,
+          0,
+          -10
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          -0.1
+        ]
+      },
+      "bbox": {
+        "xmin": -28.3697,
+        "xmax": 28.3697,
+        "ymin": -28.2843,
+        "ymax": 28.2843,
+        "zmin": -0.1,
+        "zmax": 399.9
+      }
+    },
+    {
+      "id": 3,
+      "name": "keep_blade_surface",
+      "part": null,
+      "kind": "contour",
+      "primitive_type": "twisted_loft",
+      "operation": "join",
+      "parameters": {
+        "profile": [
+          [
+            -1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "stations": [
+          [
+            0,
+            0,
+            0,
+            1
+          ],
+          [
+            1,
+            0,
+            0,
+            1
+          ]
+        ]
+      },
+      "attach": {
+        "to": "turbine_blade",
+        "at": "center"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          -0.5,
+          199.4
+        ]
+      },
+      "bbox": {
+        "xmin": -1.0,
+        "xmax": 1.0,
+        "ymin": -0.5,
+        "ymax": 0.5,
+        "zmin": 199.4,
+        "zmax": 200.4
+      }
+    },
+    {
+      "id": 4,
+      "name": "blade_body",
+      "part": null,
+      "kind": "contour",
+      "primitive_type": "twisted_loft",
+      "operation": "join",
+      "parameters": {
+        "profile": [
+          [
+            -1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "stations": [
+          [
+            0,
+            0,
+            0,
+            1
+          ],
+          [
+            1,
+            0,
+            0,
+            1
+          ]
+        ]
+      },
+      "attach": {
+        "to": "turbine_blade",
+        "at": "center"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          -0.5,
+          199.4
+        ]
+      },
+      "bbox": {
+        "xmin": -1.0,
+        "xmax": 1.0,
+        "ymin": -0.5,
+        "ymax": 0.5,
+        "zmin": 199.4,
+        "zmax": 200.4
+      }
+    },
+    {
+      "id": 5,
+      "name": "length_along_axi",
+      "part": null,
+      "kind": "contour",
+      "primitive_type": "twisted_loft",
+      "operation": "join",
+      "parameters": {
+        "profile": [
+          [
+            -1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "stations": [
+          [
+            0,
+            0,
+            0,
+            1
+          ],
+          [
+            1,
+            0,
+            0,
+            1
+          ]
+        ]
+      },
+      "attach": {
+        "to": "turbine_blade",
+        "at": "center"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          -0.5,
+          199.4
+        ]
+      },
+      "bbox": {
+        "xmin": -1.0,
+        "xmax": 1.0,
+        "ymin": -0.5,
+        "ymax": 0.5,
+        "zmin": 199.4,
+        "zmax": 200.4
+      }
+    },
+    {
+      "id": 6,
+      "name": "along_blade_length",
+      "part": null,
+      "kind": "contour",
+      "primitive_type": "twisted_loft",
+      "operation": "join",
+      "parameters": {
+        "profile": [
+          [
+            -1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "stations": [
+          [
+            0,
+            0,
+            0,
+            1
+          ],
+          [
+            1,
+            0,
+            0,
+            1
+          ]
+        ]
+      },
+      "attach": {
+        "to": "turbine_blade",
+        "at": "center"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          -0.5,
+          199.4
+        ]
+      },
+      "bbox": {
+        "xmin": -1.0,
+        "xmax": 1.0,
+        "ymin": -0.5,
+        "ymax": 0.5,
+        "zmin": 199.4,
+        "zmax": 200.4
+      }
+    },
+    {
+      "id": 7,
+      "name": "blade_primary_axi",
+      "part": null,
+      "kind": "contour",
+      "primitive_type": "twisted_loft",
+      "operation": "join",
+      "parameters": {
+        "profile": [
+          [
+            -1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "stations": [
+          [
+            0,
+            0,
+            0,
+            1
+          ],
+          [
+            1,
+            0,
+            0,
+            1
+          ]
+        ]
+      },
+      "attach": {
+        "to": "turbine_blade",
+        "at": "center"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          -0.5,
+          199.4
+        ]
+      },
+      "bbox": {
+        "xmin": -1.0,
+        "xmax": 1.0,
+        "ymin": -0.5,
+        "ymax": 0.5,
+        "zmin": 199.4,
+        "zmax": 200.4
+      }
+    },
+    {
+      "id": 8,
+      "name": "blade_airfoil_shape",
+      "part": null,
+      "kind": "contour",
+      "primitive_type": "twisted_loft",
+      "operation": "join",
+      "parameters": {
+        "profile": [
+          [
+            -1,
+            0
+          ],
+          [
+            1,
+            0
+          ],
+          [
+            0,
+            1
+          ]
+        ],
+        "stations": [
+          [
+            0,
+            0,
+            0,
+            1
+          ],
+          [
+            1,
+            0,
+            0,
+            1
+          ]
+        ]
+      },
+      "attach": {
+        "to": "turbine_blade",
+        "at": "center"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          -0.5,
+          199.4
+        ]
+      },
+      "bbox": {
+        "xmin": -1.0,
+        "xmax": 1.0,
+        "ymin": -0.5,
+        "ymax": 0.5,
+        "zmin": 199.4,
+        "zmax": 200.4
+      }
+    }
+  ]
+}

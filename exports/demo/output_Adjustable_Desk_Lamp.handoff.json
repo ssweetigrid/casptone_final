@@ -1,0 +1,205 @@
+{
+  "schema": "forgecad.handoff.v1",
+  "title": "Adjustable Desk Lamp",
+  "assembly_kind": "assembly",
+  "units": "mm",
+  "placement_exact": true,
+  "measured_bbox": {
+    "width": 224.006,
+    "length": 161.048,
+    "height": 455.916
+  },
+  "verification_token": "735419867fe17adb2d39c5c247fdd0de5ce0c4893edb490ae1be18db9d0bf273",
+  "feature_count": 5,
+  "features": [
+    {
+      "id": 1,
+      "name": "Base",
+      "part": null,
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "new",
+      "parameters": {
+        "radius": 80,
+        "height": 25
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          12.5
+        ]
+      },
+      "bbox": {
+        "xmin": -80.0249,
+        "xmax": 80.0249,
+        "ymin": -80.0,
+        "ymax": 80.0,
+        "zmin": -0.0249,
+        "zmax": 25.0249
+      }
+    },
+    {
+      "id": 2,
+      "name": "Lower_Arm",
+      "part": null,
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "new",
+      "parameters": {
+        "length": 15,
+        "width": 15,
+        "height": 250
+      },
+      "attach": {
+        "to": "Base",
+        "at": "top",
+        "my_anchor": "bottom"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          30.0,
+          0.0
+        ],
+        "translation": [
+          -0.0,
+          -0.0,
+          137.003175
+        ]
+      },
+      "bbox": {
+        "xmin": -68.9952,
+        "xmax": 68.9952,
+        "ymin": -7.5,
+        "ymax": 7.5,
+        "zmin": 25.0,
+        "zmax": 249.0064
+      }
+    },
+    {
+      "id": 3,
+      "name": "Upper_Arm",
+      "part": null,
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "new",
+      "parameters": {
+        "length": 15,
+        "width": 15,
+        "height": 250
+      },
+      "attach": {
+        "to": "Lower_Arm",
+        "at": "top",
+        "my_anchor": "bottom"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          -60.0,
+          0.0
+        ],
+        "translation": [
+          -12.124585,
+          -0.0,
+          297.001144
+        ]
+      },
+      "bbox": {
+        "xmin": -124.1278,
+        "xmax": 99.8786,
+        "ymin": -7.5,
+        "ymax": 7.5,
+        "zmin": 228.006,
+        "zmax": 365.9963
+      }
+    },
+    {
+      "id": 4,
+      "name": "Shade",
+      "part": null,
+      "kind": "primitive",
+      "primitive_type": "cone",
+      "operation": "new",
+      "parameters": {
+        "base_diameter": 30,
+        "top_diameter": 150,
+        "height": 140
+      },
+      "attach": {
+        "to": "Upper_Arm",
+        "at": "top",
+        "my_anchor": "bottom"
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          90.0,
+          0.0
+        ],
+        "translation": [
+          -116.627763,
+          6.073771,
+          380.926844
+        ]
+      },
+      "bbox": {
+        "xmin": -116.6278,
+        "xmax": 23.3722,
+        "ymin": -68.9262,
+        "ymax": 81.0738,
+        "zmin": 305.9268,
+        "zmax": 455.9268
+      }
+    },
+    {
+      "id": 5,
+      "name": "Shade_Cavity",
+      "part": "Shade",
+      "kind": "primitive",
+      "primitive_type": "cone",
+      "operation": "cut",
+      "parameters": {
+        "base_diameter": 26,
+        "top_diameter": 146,
+        "height": 140
+      },
+      "attach": {
+        "to": "Shade",
+        "at": "top",
+        "my_anchor": "top",
+        "offset": [
+          0,
+          0,
+          2
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -46.627763,
+          6.073771,
+          315.826844
+        ]
+      },
+      "bbox": {
+        "xmin": -119.6278,
+        "xmax": 26.3722,
+        "ymin": -66.9262,
+        "ymax": 79.0738,
+        "zmin": 315.8268,
+        "zmax": 455.8268
+      }
+    }
+  ]
+}

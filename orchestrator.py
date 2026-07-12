@@ -41,6 +41,7 @@ from tools import get_tools
 from trace_view import render_trace
 from cad_kernel import kernel, verify as verify_mod, render as render_mod, attestation
 import plan_store
+import structure_store
 
 load_dotenv()
 
@@ -187,13 +188,18 @@ def generate_primitives_summary():
     return "\n".join(lines)
 
 
-def generate_task_instructions(user_prompt, established_block="", reference_block="", edit_block=""):
+def generate_task_instructions(user_prompt, established_block="", reference_block="",
+                               edit_block="", structure_seed_block=""):
     """Assemble the per-run TASK instructions (the variable half of the prompt). DELIBERATELY SLIM:
     the FULL contract (the loop, placement/attach, single_solid-vs-assembly, termination, the hard
     rules) lives ONCE in skills/core.md (the always-present role), so this must NOT re-explain it.
     It carries only the START-HERE fast path, the token contract, the load-on-demand pointers, and
     the per-run request. Static framing comes FIRST and the per-run VARIABLE blocks come LAST, so the
-    static prefix stays byte-identical across runs (prompt-cache friendly — see generate_task_..._static)."""
+    static prefix stays byte-identical across runs (prompt-cache friendly — see generate_task_..._static).
+
+    structure_seed_block (optional): host-proven topology prior from structure_store — ONLY in the
+    variable section so it never breaks the prompt-cache static prefix. Never a finished design.
+    """
     static = [
         "START HERE — build early, then iterate. Your ROLE INSTRUCTIONS (above) hold the FULL",
         "contract. Do not re-print them; define helpers ONCE and reuse.",
@@ -229,7 +235,10 @@ def generate_task_instructions(user_prompt, established_block="", reference_bloc
         "       - if form_status==reject / auto_final_ok==false: FORM_GATE — MUST refine from",
         "         missing_features_structured (not only attach offsets). FINAL only when form passes,",
         "         OR budget nearly exhausted with assumptions including form_needs_review.",
-        "  5. Lazy skills only when needed: joints | patterns | freeform | assembly | verify.",
+        "  5. Lazy skills only when needed: joints | patterns | freeform | assembly | verify | structure_naming.",
+        "  6. If a STRUCTURE SEED block is present below: treat it as optional host topology prior only.",
+        "       Prefer stable role names (seat, leg, hub…). Copy USED_FROM card_ids into P['assumptions'].",
+        "       Still validate+build_verify; never paste freeform code from memory.",
         "",
         "THE TOKEN CONTRACT: geometry PASS + verbatim verification_token on the EXACT plan.",
         "SUCCESS FINAL also requires form acceptance (auto_final_ok) unless budget-end form_needs_review.",
@@ -240,7 +249,7 @@ def generate_task_instructions(user_prompt, established_block="", reference_bloc
     freeform_hint = _freeform_prior_hint(user_prompt)
     variable = [f"The user wants to design: '{user_prompt}'.",
                 freeform_hint,
-                established_block, reference_block, edit_block]
+                established_block, reference_block, edit_block, structure_seed_block]
     return chr(10).join(static + variable)
 
 
@@ -606,10 +615,38 @@ def _run_pipeline_impl(user_prompt, established_qa, reference_image_path=None, r
         except Exception as e:
             print(f"[edit] could not load '{edit_ref}' ({e}); proceeding as a fresh design.")
 
+    # ---- Proven Structure Memory: host-only retrieve of topology priors (anti-hallucination).
+    #      Seed lives ONLY in the variable task section (prompt-cache static prefix untouched).
+    structure_seed_block = ""
+    structure_metrics = structure_store._empty_metrics("none")
+    n_cards_before = 0
+    try:
+        n_cards_before = len(structure_store.list_cards())
+    except Exception:
+        n_cards_before = 0
+    try:
+        _ret = structure_store.retrieve(user_prompt)
+        structure_metrics = _ret.get("metrics") or structure_metrics
+        if _ret.get("seed"):
+            structure_seed_block = _ret["seed"]
+            print(f"[structure_memory] hit={structure_metrics.get('structure_hit')} "
+                  f"cards={structure_metrics.get('seed_card_ids')} "
+                  f"chars={structure_metrics.get('chars_injected')} bank={n_cards_before}")
+            for _p in (structure_metrics.get("priors") or []):
+                print(f"[structure_memory]   USED_FROM {_p.get('card_id')} "
+                      f"{_p.get('title')!r} score={_p.get('score')}")
+        else:
+            print(f"[structure_memory] hit={structure_metrics.get('structure_hit')} "
+                  f"(no seed) bank={n_cards_before}")
+    except Exception as e:
+        print(f"[structure_memory] retrieve skipped ({e})")
+        structure_metrics = structure_store._empty_metrics("error")
+
     # ---- The stateful task: draft -> validate -> build+verify -> reason -> repeat -> FINAL.
     payload = {"role_instructions": "",
                "task_instructions": generate_task_instructions(
-                   user_prompt, established_block, reference_block, edit_block)}
+                   user_prompt, established_block, reference_block, edit_block,
+                   structure_seed_block=structure_seed_block)}
 
     # ==========================================
     # Schema (structural for fast-rlm; full Pydantic post-FINAL) — UNCHANGED contract.
@@ -810,6 +847,8 @@ def _run_pipeline_impl(user_prompt, established_qa, reference_image_path=None, r
         "export_dir": str(_edir),
         "run_label": _safe,
         "user_prompt": user_prompt,
+        "structure_metrics": structure_metrics,
+        "n_cards_before": n_cards_before,
     }
     try:
         save_pipeline_state(_safe, state)
@@ -867,6 +906,7 @@ def _host_finalize_impl(state: dict):
     _size_constraint = state.get("size_constraint")
     usage = state.get("usage")
     _safe = state.get("run_label") or "unknown"
+    _learning_rec = None
     render_dir = Path(state.get("render_dir") or (Path(__file__).parent / "renders" / _safe))
     export_dir = Path(state.get("export_dir") or (Path(__file__).parent / "exports" / _safe))
     render_dir.mkdir(parents=True, exist_ok=True)
@@ -988,11 +1028,22 @@ def _host_finalize_impl(state: dict):
     except Exception as e:
         print(f"Handoff warning (non-fatal): {e}")
 
+    # Stamp structure-memory provenance so the saved plan/graph shows USED_FROM priors.
+    _sm = state.get("structure_metrics") if isinstance(state, dict) else None
+    try:
+        plan_dict = structure_store.stamp_plan_provenance(plan_dict, _sm)
+        if (plan_dict.get("_structure_memory") or {}).get("seed_card_ids"):
+            print(f"[structure_memory] stamped provenance on plan: "
+                  f"{plan_dict['_structure_memory'].get('seed_card_ids')}")
+    except Exception as e:
+        print(f"[structure_memory] stamp warning (non-fatal): {e}")
+
     try:
         saved = plan_store.save_plan(plan_dict, plan_dict.get("title"))
         print(f"Saved plan to store: id={saved['id']} (reuse with FORGECAD_EDIT={saved['id']} or =latest)")
     except Exception as e:
         print(f"Plan-store save warning (non-fatal): {e}")
+        saved = None
 
     form_status = None
     form_notes = None
@@ -1015,6 +1066,76 @@ def _host_finalize_impl(state: dict):
         print(f"Form critic post-pass skipped: {e}")
         form_status = "unavailable"
         auto_final_ok = True
+
+    # Index proven structure for future runs (host extract only — no LLM ontology).
+    # Freeform OK: topology enters graph; code_sketch never enters seed. Confidence from trust_tier.
+    _has_ff = any(
+        (s.get("primitive_type") or "") == "custom"
+        for s in (plan_dict.get("primitives_sequence") or []) if isinstance(s, dict)
+    )
+    try:
+        _plan_ref = None
+        if saved and saved.get("path"):
+            _plan_ref = saved.get("path")
+        _sr = structure_store.extract_and_save(
+            plan_dict,
+            outcome="accepted",
+            source_run=str((state.get("run_label") if isinstance(state, dict) else None) or _safe),
+            prompt=str((state.get("user_prompt") if isinstance(state, dict) else None) or ""),
+            plan_ref=_plan_ref,
+            metrics=_sm,
+            retrieved_priors=(_sm or {}).get("priors") if isinstance(_sm, dict) else None,
+            trust_tier=trust_tier,
+            human_approved=False,
+        )
+        if _sr.get("ok"):
+            print(f"[structure_memory] indexed card_id={_sr.get('card_id')} "
+                  f"parts={len((_sr.get('card') or {}).get('topology', {}).get('parts') or [])} "
+                  f"edges={len((_sr.get('card') or {}).get('topology', {}).get('edges') or [])} "
+                  f"freeform={_has_ff} conf={(_sr.get('card') or {}).get('confidence')}")
+            try:
+                print(structure_store.tree_text(_sr["card"]))
+            except Exception:
+                pass
+        elif _sr.get("skipped"):
+            print(f"[structure_memory] index skipped: {_sr.get('reason')}")
+    except Exception as e:
+        print(f"[structure_memory] index warning (non-fatal): {e}")
+
+    # Learning ledger: proves intelligence over runs (hit vs baseline tokens/iters).
+    _learning_rec = None
+    try:
+        _n_bvr = None
+        try:
+            # best-effort: count from usage or ledger in geometry if present
+            _n_bvr = (state.get("num_build_iterations") if isinstance(state, dict) else None)
+        except Exception:
+            _n_bvr = None
+        _learning_rec = structure_store.record_finalize_learning(
+            run_label=_safe,
+            prompt=str((state.get("user_prompt") if isinstance(state, dict) else None) or ""),
+            structure_metrics=_sm if isinstance(_sm, dict) else {},
+            usage=usage if isinstance(usage, dict) else {},
+            num_build_iterations=_n_bvr,
+            n_bvr=_n_bvr,
+            geometry_status="PASS" if (verify_report or {}).get("verdict") == "PASS" else "FAIL",
+            trust_tier=trust_tier,
+            contains_freeform=_has_ff,
+            outcome="accepted",
+            n_cards_before=int((state.get("n_cards_before") if isinstance(state, dict) else 0) or 0),
+            n_cards_after=len(structure_store.list_cards()),
+            plan_title=plan_dict.get("title"),
+        )
+        print(
+            f"[learning] hit={_learning_rec.get('structure_hit')} "
+            f"object={_learning_rec.get('object_key')} "
+            f"tokens={_learning_rec.get('total_tokens')} "
+            f"baseline_tok={_learning_rec.get('baseline_avg_tokens')} "
+            f"saved_tok≈{_learning_rec.get('tokens_saved_est')} "
+            f"bank={_learning_rec.get('n_cards_before')}→{_learning_rec.get('n_cards_after')}"
+        )
+    except Exception as e:
+        print(f"[learning] ledger warning (non-fatal): {e}")
 
     try:
         if checkpoint_path and os.path.exists(checkpoint_path):
@@ -1090,6 +1211,8 @@ def _host_finalize_impl(state: dict):
         "usage_summary": usage_summary,
         "user_id": os.environ.get("FORGECAD_USER_ID"),
         "run_label": _safe,
+        "structure_metrics": _sm if isinstance(_sm, dict) else state.get("structure_metrics"),
+        "learning": _learning_rec,
     }
 
 

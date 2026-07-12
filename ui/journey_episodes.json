@@ -1,0 +1,55 @@
+[
+  {
+    "id": "impeller",
+    "prompt": "I need a centrifugal compressor impeller with seven blades.",
+    "stl": "exports/demo/output_Centrifugal_Compressor_Impeller.stl",
+    "step": "exports/demo/output_Centrifugal_Compressor_Impeller.step",
+    "cq": "exports/demo/output_Centrifugal_Compressor_Impeller.cq.py",
+    "render": "renders/demo/output_Centrifugal_Compressor_Impeller.png",
+    "plan_lines": [
+      "title: Centrifugal Compressor Impeller",
+      "assembly_kind: single_solid",
+      "units: mm",
+      "  - impeller · custom",
+      "bbox: 999.99×999.892×150.0 mm",
+      "status: awaiting host verify…"
+    ]
+  },
+  {
+    "id": "lamp",
+    "prompt": "I need an adjustable desk lamp.",
+    "stl": "exports/demo/output_Adjustable_Desk_Lamp.stl",
+    "step": "exports/demo/output_Adjustable_Desk_Lamp.step",
+    "cq": "exports/demo/output_Adjustable_Desk_Lamp.cq.py",
+    "render": "renders/demo/output_Adjustable_Desk_Lamp.png",
+    "plan_lines": [
+      "title: Adjustable Desk Lamp",
+      "assembly_kind: assembly",
+      "units: mm",
+      "  - Base · primitive",
+      "  - Lower_Arm · primitive",
+      "  - Upper_Arm · primitive",
+      "  - Shade · primitive",
+      "  - Shade_Cavity · primitive",
+      "bbox: 224.006×161.048×455.916 mm",
+      "status: awaiting host verify…"
+    ]
+  },
+  {
+    "id": "gear",
+    "prompt": "I need a ring gear.",
+    "stl": "exports/demo/output_Ring_Gear.stl",
+    "step": "exports/demo/output_Ring_Gear.step",
+    "cq": "exports/demo/output_Ring_Gear.cq.py",
+    "render": "renders/demo/output_Ring_Gear.png",
+    "plan_lines": [
+      "title: Ring Gear",
+      "assembly_kind: single_solid",
+      "units: mm",
+      "  - ring_body · primitive",
+      "  - tooth_cut · custom",
+      "bbox: 150.0×149.953×25.0 mm",
+      "status: awaiting host verify…"
+    ]
+  }
+]

@@ -1,0 +1,45 @@
+{
+  "schema": "forgecad.handoff.v1",
+  "title": "Centrifugal Compressor Impeller",
+  "assembly_kind": "single_solid",
+  "units": "mm",
+  "placement_exact": true,
+  "measured_bbox": {
+    "width": 999.99,
+    "length": 999.892,
+    "height": 150.0
+  },
+  "verification_token": "ca5fc6364eb612633ca32ea9954a0008d15de2dfd77c5c39b33d3b02d0174722",
+  "feature_count": 1,
+  "features": [
+    {
+      "id": 1,
+      "name": "impeller",
+      "part": null,
+      "kind": "custom",
+      "primitive_type": "custom",
+      "operation": "new",
+      "cadquery_code": "\nimport cadquery as cq\n\n# 1. Hub and backplate (solid, no bore yet)\npts = [\n    (0, 0),\n    (500, 0),\n    (500, 20),\n    (250, 50),\n    (125, 80),\n    (125, 150),\n    (0, 150)\n]\nhub = cq.Workplane(\"XZ\").polyline(pts).close().revolve(360, (0,0,0), (0,1,0))\n\n# 2. Single blade\nblade_sketch = (\n    cq.Workplane(\"XY\")\n    .moveTo(40, -10)\n    .threePointArc((250, 200), (0, 510))\n    .lineTo(-20, 510)\n    .threePointArc((230, 220), (40, 10))\n    .close()\n)\nblade = blade_sketch.extrude(160).translate((0,0,-5))\n\n# 3. Shroud cut\nshroud_pts = [\n    (0, 150),\n    (125, 150),\n    (500, 50),\n    (600, 50),\n    (600, 200),\n    (0, 200)\n]\nshroud_cut = cq.Workplane(\"XZ\").polyline(shroud_pts).close().revolve(360, (0,0,0), (0,1,0))\nblade = blade.cut(shroud_cut)\n\n# 4. Pattern blades\nblades = blade\nfor i in range(1, 5):\n    blades = blades.union(blade.rotate((0,0,0), (0,0,1), i * 72))\n\n# 5. Union hub and blades\nresult = hub.union(blades)\n\n# 6. Bottom cut\nbottom_cut = cq.Workplane(\"XY\").workplane(offset=-10).rect(1200, 1200).extrude(10)\nresult = result.cut(bottom_cut)\n\n# 7. Outer cut (trims blades flush with backplate)\nouter_cut = cq.Workplane(\"XY\").workplane(offset=-10).circle(600).circle(500).extrude(170)\nresult = result.cut(outer_cut)\n\n# 8. Cut bore and keyway\nbore = cq.Workplane(\"XY\").workplane(offset=-10).circle(50).extrude(170)\n# Make keyway very obvious: 30 wide, 30 deep, centered at Y=50\nkeyway = cq.Workplane(\"XY\").workplane(offset=-10).center(0, 50).rect(30, 30).extrude(170)\nresult = result.cut(bore).cut(keyway)\n",
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -500.0,
+        "xmax": 500.0,
+        "ymin": -500.0,
+        "ymax": 500.0,
+        "zmin": 0.0,
+        "zmax": 150.0
+      }
+    }
+  ]
+}

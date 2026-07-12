@@ -1,0 +1,350 @@
+{
+  "schema": "forgecad.handoff.v1",
+  "title": "Ergonomic Gaming Mouse",
+  "assembly_kind": "assembly",
+  "units": "mm",
+  "placement_exact": true,
+  "measured_bbox": {
+    "width": 79.848,
+    "length": 131.431,
+    "height": 74.0
+  },
+  "verification_token": "69160a63d4ea83e897121901243b75ff1928607a400eef18d707264f350b95d1",
+  "feature_count": 9,
+  "features": [
+    {
+      "id": 1,
+      "name": "main_body",
+      "part": "main_body",
+      "kind": "custom",
+      "primitive_type": "custom",
+      "operation": "new",
+      "cadquery_code": "import cadquery as cq\n# Base profile\nbody = cq.Workplane(\"XY\").ellipse(32, 62).workplane(offset=18).ellipse(34, 64).workplane(offset=40).ellipse(22, 45).translate((0, -10, 0)).loft()\n# Thumb rest on the left (negative X)\nthumb = cq.Workplane(\"XY\").transformed(offset=(-30, -10, 0)).ellipse(15, 35).workplane(offset=10).ellipse(10, 30).translate((5, 0, 0)).loft()\nresult = body.union(thumb)\ntry:\n    result = result.edges().fillet(5)\nexcept:\n    pass\n# Cut out the front-top for the click panels\ncutter = cq.Workplane(\"XY\").transformed(offset=(0, 30, 25)).box(80, 70, 40)\nresult = result.cut(cutter)\n# Cut out the central channel for the scroll wheel\nchannel_cutter = cq.Workplane(\"XY\").transformed(offset=(0, 45, 25)).box(12, 40, 30)\nresult = result.cut(channel_cutter)\n",
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -45.2671,
+        "xmax": 34.7917,
+        "ymin": -65.7202,
+        "ymax": 65.82,
+        "zmin": -0.2714,
+        "zmax": 58.0
+      }
+    },
+    {
+      "id": 2,
+      "name": "left_click_panel",
+      "part": "left_click_panel",
+      "kind": "custom",
+      "primitive_type": "custom",
+      "operation": "new",
+      "cadquery_code": "import cadquery as cq\nbody = cq.Workplane(\"XY\").ellipse(32, 62).workplane(offset=18).ellipse(34, 64).workplane(offset=40).ellipse(22, 45).translate((0, -10, 0)).loft()\nthumb = cq.Workplane(\"XY\").transformed(offset=(-30, -10, 0)).ellipse(15, 35).workplane(offset=10).ellipse(10, 30).translate((5, 0, 0)).loft()\nfull_body = body.union(thumb)\ntry:\n    full_body = full_body.edges().fillet(5)\nexcept:\n    pass\ncutter = cq.Workplane(\"XY\").transformed(offset=(-25, 30, 25)).box(40, 70, 40)\nresult = full_body.intersect(cutter)\n",
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": -42.417,
+        "xmax": -3.5126,
+        "ymin": -6.4874,
+        "ymax": 66.4874,
+        "zmin": 3.5126,
+        "zmax": 46.4874
+      }
+    },
+    {
+      "id": 3,
+      "name": "right_click_panel",
+      "part": "right_click_panel",
+      "kind": "custom",
+      "primitive_type": "custom",
+      "operation": "new",
+      "cadquery_code": "import cadquery as cq\nbody = cq.Workplane(\"XY\").ellipse(32, 62).workplane(offset=18).ellipse(34, 64).workplane(offset=40).ellipse(22, 45).translate((0, -10, 0)).loft()\nthumb = cq.Workplane(\"XY\").transformed(offset=(-30, -10, 0)).ellipse(15, 35).workplane(offset=10).ellipse(10, 30).translate((5, 0, 0)).loft()\nfull_body = body.union(thumb)\ntry:\n    full_body = full_body.edges().fillet(5)\nexcept:\n    pass\ncutter = cq.Workplane(\"XY\").transformed(offset=(25, 30, 25)).box(40, 70, 40)\nresult = full_body.intersect(cutter)\n",
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": 3.5153,
+        "xmax": 36.3367,
+        "ymin": -6.4847,
+        "ymax": 66.4847,
+        "zmin": 3.5153,
+        "zmax": 46.4847
+      }
+    },
+    {
+      "id": 4,
+      "name": "scroll_wheel",
+      "part": "scroll_wheel",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "new",
+      "parameters": {
+        "radius": 12,
+        "height": 8
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          90.0,
+          0.0
+        ],
+        "translation": [
+          25.0,
+          45.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": 20.9963,
+        "xmax": 29.0037,
+        "ymin": 33.0,
+        "ymax": 57.0,
+        "zmin": -12.0037,
+        "zmax": 12.0037
+      }
+    },
+    {
+      "id": 5,
+      "name": "dpi_button_1",
+      "part": "dpi_button_1",
+      "kind": "primitive",
+      "primitive_type": "filleted_box",
+      "operation": "new",
+      "parameters": {
+        "length": 6,
+        "width": 8,
+        "height": 4,
+        "fillet_val": 1
+      },
+      "attach": {
+        "to": "main_body",
+        "at": "top",
+        "my_anchor": "bottom",
+        "offset": [
+          0,
+          25,
+          0
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -5.104173,
+          25.0,
+          60.0
+        ]
+      },
+      "bbox": {
+        "xmin": -8.1052,
+        "xmax": -2.1032,
+        "ymin": 20.999,
+        "ymax": 29.001,
+        "zmin": 57.999,
+        "zmax": 62.001
+      }
+    },
+    {
+      "id": 6,
+      "name": "dpi_button_2",
+      "part": "dpi_button_2",
+      "kind": "primitive",
+      "primitive_type": "filleted_box",
+      "operation": "new",
+      "parameters": {
+        "length": 6,
+        "width": 8,
+        "height": 4,
+        "fillet_val": 1
+      },
+      "attach": {
+        "to": "main_body",
+        "at": "top",
+        "my_anchor": "bottom",
+        "offset": [
+          0,
+          15,
+          0
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          -5.104173,
+          15.0,
+          60.0
+        ]
+      },
+      "bbox": {
+        "xmin": -8.1052,
+        "xmax": -2.1032,
+        "ymin": 10.999,
+        "ymax": 19.001,
+        "zmin": 57.999,
+        "zmax": 62.001
+      }
+    },
+    {
+      "id": 7,
+      "name": "ventilation_slit",
+      "part": "main_body",
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "cut",
+      "parameters": {
+        "length": 40,
+        "width": 2,
+        "height": 10
+      },
+      "pattern": {
+        "kind": "linear",
+        "count": 12,
+        "step": [
+          0,
+          -4,
+          0
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "translation": [
+          0.0,
+          -20.0,
+          40.0
+        ]
+      },
+      "bbox": {
+        "xmin": -20.0,
+        "xmax": 20.0,
+        "ymin": -21.0,
+        "ymax": -19.0,
+        "zmin": 35.0,
+        "zmax": 45.0
+      }
+    },
+    {
+      "id": 8,
+      "name": "ventilation_slit_intersecting",
+      "part": "main_body",
+      "kind": "primitive",
+      "primitive_type": "box",
+      "operation": "cut",
+      "parameters": {
+        "length": 2,
+        "width": 40,
+        "height": 10
+      },
+      "pattern": {
+        "kind": "linear",
+        "count": 5,
+        "step": [
+          8,
+          0,
+          0
+        ]
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          0.0,
+          45.0
+        ],
+        "translation": [
+          17.67767,
+          -38.890873,
+          40.0
+        ]
+      },
+      "bbox": {
+        "xmin": 2.8284,
+        "xmax": 32.5269,
+        "ymin": -53.7401,
+        "ymax": -24.0416,
+        "zmin": 35.0,
+        "zmax": 45.0
+      }
+    },
+    {
+      "id": 9,
+      "name": "scroll_wheel_grip",
+      "part": "scroll_wheel",
+      "kind": "primitive",
+      "primitive_type": "cylinder",
+      "operation": "cut",
+      "parameters": {
+        "radius": 0.5,
+        "height": 10
+      },
+      "pattern": {
+        "kind": "radial",
+        "count": 18,
+        "axis": "x",
+        "center": [
+          0,
+          45,
+          25
+        ],
+        "sweep_deg": 360
+      },
+      "placement": {
+        "rotation_deg": [
+          0.0,
+          90.0,
+          0.0
+        ],
+        "translation": [
+          37.0,
+          45.0,
+          0.0
+        ]
+      },
+      "bbox": {
+        "xmin": 32.0,
+        "xmax": 42.0,
+        "ymin": 44.5,
+        "ymax": 45.5,
+        "zmin": -0.5,
+        "zmax": 0.5
+      }
+    }
+  ]
+}
