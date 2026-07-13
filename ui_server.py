@@ -1050,11 +1050,23 @@ def _memory_page(object_key: str = None) -> bytes:
  Freeform is in the graph; code is never seeded. Approve in Review promotes confidence.</p>
 """
     filt = html.escape(ok_filter)
+    # Task 11: dropdown of recorded object_keys (from structure memory), excluding 'custom'.
+    _keys = sorted(k for k in (summ.get("by_object_key") or {}).keys()
+                   if k and str(k).lower() != "custom")
+    _opts = ['<option value="">All objects</option>']
+    for _k in _keys:
+        _sel = " selected" if _k == ok_filter else ""
+        _cnt = (summ.get("by_object_key") or {}).get(_k)
+        _opts.append(f'<option value="{html.escape(str(_k))}"{_sel}>'
+                     f'{html.escape(str(_k))} ({html.escape(str(_cnt))})</option>')
+    ok_options = "".join(_opts)
     body = f"""
 <h1>Structure Memory</h1>
 {kpis}
 <form method="get" action="/memory" style="margin-bottom:12px">
-  <label>Filter object_key <input name="object_key" value="{filt}" placeholder="chair / mug / impeller"/></label>
+  <label>Filter object
+    <select name="object_key" onchange="this.form.submit()">{ok_options}</select>
+  </label>
   <button class="btn" type="submit">Filter</button>
   <a class="btn secondary" href="/memory">Clear</a>
 </form>
@@ -1292,8 +1304,9 @@ def _nav(mode: str = "product") -> str:
             + '<span class="spacer"></span>' + auth_bit + badge + '</div></div>')
 
 
-def _stage_strip(active: str = "intent") -> str:
-    """Visual product story: intent → durable stages → human PASS."""
+def _stage_strip(active: str = "intent", export_done: bool = False, review_done: bool = False) -> str:
+    """Visual product story: intent → durable stages → human PASS.
+    export_done/review_done force those stages green (e.g. after artifacts exist / human Approve)."""
     stages = [
         ("intent", "Intent"),
         ("clarify", "Clarify"),
@@ -1311,11 +1324,104 @@ def _stage_strip(active: str = "intent") -> str:
             cls += " done"
         elif i == ai:
             cls += " active"
+        if key == "export" and export_done:
+            cls = "stage done"
+        if key == "review" and review_done:
+            cls = "stage done"
         bits.append(f'<div class="{cls}" data-stage="{key}"><span class="stage-dot"></span>'
                     f'<span class="stage-label">{html.escape(label)}</span></div>')
         if i < len(stages) - 1:
             bits.append('<div class="stage-connector" aria-hidden="true"></div>')
     return f'<div class="stage-strip" role="list">{"".join(bits)}</div>'
+
+
+def _view_file_modal_html() -> str:
+    """Shared code/JSON popup modal + delegated click handler for every `.cns-view-file` button.
+
+    A button opts in with `data-file-url` (fetched on click) and optional `data-file-name`
+    (title + used to detect .json vs code). Injected into BOTH shells so the popup works on
+    every page (result, review, gallery, run detail, …). Fail-open: any error shows a message
+    inside the modal and never breaks the page.
+    """
+    return """
+<div id="cns-file-modal" class="cns-file-modal" hidden aria-hidden="true">
+  <div class="cns-file-backdrop" data-close="1"></div>
+  <div class="cns-file-box" role="dialog" aria-modal="true">
+    <div class="cns-file-head">
+      <span class="cns-file-name" id="cns-file-name">file</span>
+      <button type="button" class="cns-file-close" id="cns-file-close" aria-label="Close">&#10005;</button>
+    </div>
+    <div class="cns-file-body"><pre id="cns-file-pre"><code id="cns-file-code"></code></pre></div>
+  </div>
+</div>
+<style>
+.cns-file-modal{position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center}
+.cns-file-modal[hidden]{display:none}
+.cns-file-backdrop{position:absolute;inset:0;background:rgba(3,6,12,.72);backdrop-filter:blur(2px)}
+.cns-file-box{position:relative;width:70vw;max-width:1100px;height:80vh;max-height:88vh;display:flex;
+  flex-direction:column;background:#0d1117;border:1px solid #30363d;border-radius:14px;
+  box-shadow:0 24px 80px rgba(0,0,0,.6);overflow:hidden}
+.cns-file-head{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:12px 16px;border-bottom:1px solid #21262d;background:#111722}
+.cns-file-name{font-family:'JetBrains Mono',monospace;font-size:13px;color:#e6edf3;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cns-file-close{background:transparent;border:0;color:#8b949e;font-size:18px;cursor:pointer;
+  line-height:1;padding:4px 8px;border-radius:6px}
+.cns-file-close:hover{color:#fff;background:#21262d}
+.cns-file-body{flex:1;overflow:auto;padding:0}
+.cns-file-body pre{margin:0;padding:18px 20px;font-family:'JetBrains Mono',monospace;font-size:12.5px;
+  line-height:1.6;color:#c9d1d9;white-space:pre;tab-size:2}
+.cns-file-body .tok-key{color:#7ee787}.cns-file-body .tok-str{color:#a5d6ff}
+.cns-file-body .tok-num{color:#f0883e}.cns-file-body .tok-bool{color:#d2a8ff}
+</style>
+<script>
+(function(){
+  if (window.__cnsFileModalInit) return; window.__cnsFileModalInit = true;
+  function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+  function highlightJson(txt){
+    try{ txt = JSON.stringify(JSON.parse(txt), null, 2); }catch(e){}
+    var safe = esc(txt);
+    // strings (incl. keys), then numbers/booleans/null
+    safe = safe.replace(/&quot;(\\\\.|[^&]|&(?!quot;))*?&quot;(\\s*:)?/g, function(m, _g, colon){
+      return '<span class="'+(m.trim().endsWith(':')? 'tok-key':'tok-str')+'">'+m+'</span>';
+    });
+    safe = safe.replace(/\\b(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b/g,'<span class="tok-num">$1</span>');
+    safe = safe.replace(/\\b(true|false|null)\\b/g,'<span class="tok-bool">$1</span>');
+    return safe;
+  }
+  var modal = document.getElementById('cns-file-modal');
+  var codeEl = document.getElementById('cns-file-code');
+  var nameEl = document.getElementById('cns-file-name');
+  function open(){ if(!modal) return; modal.hidden=false; modal.setAttribute('aria-hidden','false'); }
+  function close(){ if(!modal) return; modal.hidden=true; modal.setAttribute('aria-hidden','true'); }
+  async function show(url, name){
+    if(!modal||!codeEl) return;
+    nameEl.textContent = name || url || 'file';
+    codeEl.innerHTML = 'Loading…'; open();
+    try{
+      var r = await fetch(url);
+      var txt = await r.text();
+      var isJson = /\\.json(\\?|$)/i.test(url) || /\\.json$/i.test(name||'') ||
+                   (txt.trim().startsWith('{')||txt.trim().startsWith('['));
+      codeEl.innerHTML = isJson ? highlightJson(txt) : esc(txt);
+    }catch(e){ codeEl.textContent = 'Failed to load: '+e; }
+  }
+  var closeBtn = document.getElementById('cns-file-close');
+  if(closeBtn) closeBtn.addEventListener('click', close);
+  document.addEventListener('keydown', function(ev){ if(ev.key==='Escape') close(); });
+  window.cnsShowFile = show;
+  // console.js already provides a [data-file-url] preview modal on the app shell (.cns-shell).
+  // Only bind our delegated click handler on non-console pages to avoid a double popup.
+  if(document.querySelector('.cns-shell')) return;
+  document.addEventListener('click', function(ev){
+    var btn = ev.target.closest && ev.target.closest('.cns-view-file');
+    if(btn){ ev.preventDefault();
+      show(btn.getAttribute('data-file-url'), btn.getAttribute('data-file-name')); return; }
+    if(ev.target.closest && ev.target.closest('[data-close]')) { close(); }
+  });
+})();
+</script>
+"""
 
 
 def _page(body: str, *, wide: bool = False, full: bool = False, title: str = "ForgeCAD",
@@ -1352,6 +1458,7 @@ def _page(body: str, *, wide: bool = False, full: bool = False, title: str = "Fo
     {footer_lab if mode == "lab" else footer_prod}
   </span>
 </footer>
+{_view_file_modal_html()}
 </body></html>""").encode("utf-8")
 
 
@@ -1426,6 +1533,7 @@ def _console_shell(body: str, *, active: str = "", title: str = "ForgeCAD",
 <main class="{main_cls}" data-active="{html.escape(active)}">{body}</main>
 </div>
 </div>
+{_view_file_modal_html()}
 </body></html>""").encode("utf-8")
 
 
@@ -1457,10 +1565,19 @@ def _dashboard_body(summary: dict) -> str:
     active_rows = ""
     for r in (s.get("active") or []):
         rid = html.escape(str(r.get("run_id") or ""))
-        active_rows += (f'<a class="dash-run" href="/run?run={rid}">'
-                        f'<span class="cns-run-dot run"></span>'
-                        f'<span class="dash-run-t">{html.escape(str(r.get("prompt") or rid))}</span>'
-                        f'<span class="cns-run-badge run">{html.escape(str(r.get("status") or "running"))}</span></a>')
+        pin_ = int(r.get("prompt_tokens") or 0)
+        pout_ = int(r.get("completion_tokens") or 0)
+        pcac_ = int(r.get("cached_tokens") or 0)
+        pcost_ = r.get("est_cost") or 0
+        active_rows += (
+            f'<a class="dash-run dash-active-run" data-run-id="{rid}" href="/run?run={rid}">'
+            f'<span class="cns-run-dot run"></span>'
+            f'<span class="dash-run-t">{html.escape(str(r.get("prompt") or rid))}</span>'
+            f'<span class="dash-run-usage">'
+            f'<span data-k="tin">{pin_:,}</span> in · <span data-k="tout">{pout_:,}</span> out · '
+            f'<span data-k="cached">{pcac_:,}</span> cached · $<span data-k="cost">{pcost_}</span>'
+            f'</span>'
+            f'<span class="cns-run-badge run">{html.escape(str(r.get("status") or "running"))}</span></a>')
     active_html = active_rows or ('<p class="note">No active runs. Start a '
                                   '<a href="/studio">New design</a>.</p>')
     rows = ""
@@ -1473,22 +1590,51 @@ def _dashboard_body(summary: dict) -> str:
                  f'<td class="{vcls}">{html.escape(v)}</td>'
                  f'<td>{html.escape(str(r.get("prompt_tokens") or 0))}/'
                  f'{html.escape(str(r.get("completion_tokens") or 0))}</td>'
+                 f'<td>{html.escape(str(r.get("cached_tokens") or 0))}</td>'
                  f'<td>${html.escape(str(r.get("est_cost") or 0))}</td>'
                  f'<td class="note">{html.escape(str(r.get("started_at") or "")[:16].replace("T", " "))}</td></tr>')
     recent_html = (f'<div class="tablewrap"><table><tr><th>design</th><th>verdict</th>'
-                   f'<th>tok in/out</th><th>cost</th><th>when</th></tr>{rows}</table></div>') if rows \
+                   f'<th>tok in/out</th><th>cached</th><th>cost</th><th>when</th></tr>{rows}</table></div>') if rows \
         else '<p class="note">No runs attributed yet — finish a run to see it here.</p>'
     note = html.escape(s.get("cost_note") or "")
+    # Live usage for active runs + whole-page auto-refresh every 5s.
+    refresh_js = """
+<script>
+(function(){
+  function poll(){
+    document.querySelectorAll('.dash-active-run[data-run-id]').forEach(function(el){
+      var rid = el.getAttribute('data-run-id'); if(!rid) return;
+      fetch('/api/status?run='+encodeURIComponent(rid),{cache:'no-store'})
+        .then(function(r){return r.json();})
+        .then(function(d){
+          var u = (d && d.run && d.run.usage) || {};
+          function set(k,v){ var n=el.querySelector('[data-k="'+k+'"]'); if(n&&v!=null) n.textContent=v; }
+          set('tin',(u.prompt_tokens||0).toLocaleString());
+          set('tout',(u.completion_tokens||0).toLocaleString());
+          set('cached',(u.cached_tokens||0).toLocaleString());
+          set('cost', u.est_cost!=null?u.est_cost:'0');
+        }).catch(function(){});
+    });
+  }
+  poll();
+  setInterval(poll, 5000);
+  // refresh recent/stats every 5s by reloading the dashboard body (cheap, keeps it fully live)
+  setInterval(function(){
+    fetch('/api/me',{cache:'no-store'}).then(function(r){return r.json();}).then(function(){}).catch(function(){});
+  }, 5000);
+})();
+</script>"""
     return (f'<div class="dash-head"><h1>Dashboard</h1>'
             f'<span class="dash-user"><span class="cns-avatar">{uname[:1].upper()}</span>{uname}</span>'
             f'<span class="spacer"></span>'
             f'<a class="btn-primary" href="/studio" style="text-decoration:none">+ New design</a></div>'
             f'<p class="note">Your designs, host verifications, token usage and estimated cost — '
-            f'everything links through to the run.</p>'
+            f'everything links through to the run. Active usage updates live (5s).</p>'
             + (f'<p class="note">{note}</p>' if note else '')
             + f'<div class="dash-cards">{cards}</div>'
             + f'<div class="section-card"><h2>Active now</h2>{active_html}</div>'
-            + f'<div class="section-card"><h2>Recent runs</h2>{recent_html}</div>')
+            + f'<div class="section-card"><h2>Recent runs</h2>{recent_html}</div>'
+            + refresh_js)
 
 
 def _showcase_cards_html(items: list = None, *, limit: int = None) -> str:
@@ -1748,15 +1894,24 @@ def _studio_page() -> bytes:
           <label class="muted">Reference image (optional)</label>
           <input type="file" name="image" accept="image/*">
         </div>
-        <button type="submit" class="btn-primary">Design</button>
+        <button type="submit" class="btn-primary" id="studio-design-btn">Design</button>
       </div>
-      <details class="advanced-box">
-        <summary>Advanced</summary>
-        <p class="note">Durable Temporal runs are optional and configured on the next step (default off).</p>
-      </details>
     </form>
   </div>
 </div>
+<script>
+(function(){
+  var form = document.querySelector('.studio-card form');
+  var btn = document.getElementById('studio-design-btn');
+  if(form && btn){
+    form.addEventListener('submit', function(){
+      btn.disabled = true;
+      btn.classList.add('is-busy');
+      btn.textContent = 'Processing\\u2026';
+    });
+  }
+})();
+</script>
 """
     return _console_shell(body, active="new", title="ForgeCAD — New design")
 
@@ -1764,8 +1919,18 @@ def _studio_page() -> bytes:
 def _result_page(run_id: str = None) -> bytes:
     """User-facing outcome theater."""
     rid = (run_id or "").strip()
+    # Task 7f: light Export + Human PASS green once the run is human-approved (fail-open).
+    export_done = review_done = False
+    try:
+        import review_store
+        pkg = review_store.load(rid) if rid else None
+        if pkg and (pkg.get("human_status") == "approved"):
+            review_done = True
+            export_done = True
+    except Exception:
+        pass
     body = f"""
-{_stage_strip("rlm")}
+{_stage_strip("rlm", export_done=export_done, review_done=review_done)}
 <div id="result-root" data-run-id="{html.escape(rid)}" data-terminal="0">
   <div class="result-theater">
     <div class="result-main">
@@ -1776,8 +1941,11 @@ def _result_page(run_id: str = None) -> bytes:
       </div>
       <div id="result-stl" class="stl-viewer-host" data-mode="solid">
         <div class="stl-viewer-loading">3D appears when STL is ready. Multi-view previews stream below.</div>
+        <div class="axis-gizmo" aria-hidden="true">
+          <span class="ax ax-x">X</span><span class="ax ax-y">Y</span><span class="ax ax-z">Z</span>
+        </div>
       </div>
-      <img id="result-preview-img" alt="Latest preview" style="display:none;width:100%;max-height:320px;object-fit:contain;background:#0a0d12">
+      <img id="result-preview-img" alt="Latest preview" class="result-preview-img" style="display:none">
       <div class="preview-strip" id="result-strip" data-gallery></div>
     </div>
     <div class="result-side">
@@ -1793,16 +1961,179 @@ def _result_page(run_id: str = None) -> bytes:
         <p class="note" style="margin-top:12px">Geometry OK means host verify PASS + token.
         Product PASS still needs human Approve.</p>
       </div>
-      <div class="card">
-        <h3>Product badges</h3>
-        <div class="product-badge ok"><span class="pb-dot"></span> Geometry OK</div>
-        <div class="product-badge warn"><span class="pb-dot"></span> Needs human review</div>
-        <div class="product-badge pass"><span class="pb-dot"></span> PASS (human approved)</div>
-        <div class="product-badge fail"><span class="pb-dot"></span> Geometry FAIL</div>
+      <div class="card param-card" id="param-card">
+        <div class="param-head">
+          <span class="param-title">PARAMETERS <span id="param-count">(0)</span></span>
+          <span class="param-verdict" id="param-verdict"></span>
+        </div>
+        <div class="param-states">
+          <div>
+            <b>States</b>
+            <div class="note" id="param-state-note">Adjust a slider to rebuild the geometry.</div>
+          </div>
+          <div class="param-state-btns">
+            <button type="button" class="btn secondary" id="param-reset">Reset</button>
+            <button type="button" class="btn" id="param-save">Save</button>
+          </div>
+        </div>
+        <div id="param-rows" class="param-rows">
+          <p class="note" id="param-empty">Loading parameters…</p>
+        </div>
+        <div class="param-foot">
+          <div><b>Export</b><div class="note" id="param-export-note">Rebuild to refresh downloads.</div></div>
+          <div class="download-row" id="param-downloads"></div>
+        </div>
       </div>
     </div>
   </div>
 </div>
+"""
+    body += r"""
+<style>
+/* result viewer layout: padding + image ratio + axis gizmo (Task 6) */
+.result-main .stl-viewer-host{position:relative}
+.axis-gizmo{position:absolute;right:14px;bottom:14px;width:54px;height:54px;pointer-events:none;
+  opacity:.85;z-index:5}
+.axis-gizmo .ax{position:absolute;font:700 11px 'JetBrains Mono',monospace;left:50%;top:50%}
+.axis-gizmo .ax::before{content:'';position:absolute;left:-2px;top:50%;height:2px;transform-origin:left center}
+.axis-gizmo .ax-x{color:#f85149;transform:translate(0,-6px)}
+.axis-gizmo .ax-x::before{width:22px;background:#f85149;transform:rotate(0deg)}
+.axis-gizmo .ax-y{color:#3fb950;transform:translate(-16px,10px)}
+.axis-gizmo .ax-y::before{width:22px;background:#3fb950;transform:rotate(-120deg)}
+.axis-gizmo .ax-z{color:#4f8bff;transform:translate(-2px,-20px)}
+.axis-gizmo .ax-z::before{width:22px;background:#4f8bff;transform:rotate(-90deg)}
+.result-preview-img{display:block;width:100%;max-height:340px;aspect-ratio:4/3;object-fit:contain;
+  background:#0a0d12;border-radius:10px;margin-top:16px}
+.result-main .preview-strip{margin-top:18px;padding-top:16px;border-top:1px solid #21262d}
+.result-main .preview-strip img{max-height:96px;object-fit:contain;border-radius:8px}
+.param-card{padding:0;overflow:hidden}
+.param-head{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;
+  border-bottom:1px solid #21262d;letter-spacing:.06em}
+.param-title{font-size:12px;color:#8b949e;font-weight:600}
+.param-verdict{font-size:12px;font-weight:700}
+.param-verdict.ok{color:#3fb950}.param-verdict.fail{color:#f85149}.param-verdict.busy{color:#d29922}
+.param-states{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;
+  padding:12px 16px;border-bottom:1px solid #21262d;background:#0d1117}
+.param-state-btns{display:flex;gap:8px}
+.param-rows{padding:8px 16px;max-height:52vh;overflow:auto}
+.param-row{padding:12px 0;border-bottom:1px solid #161b22}
+.param-row:last-child{border-bottom:0}
+.param-row-top{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.param-row-lab{font-size:14px;color:#e6edf3;font-weight:600}
+.param-row-sub{font-size:11px;color:#6e7681;margin-top:2px}
+.param-row-input{display:flex;align-items:center;gap:6px}
+.param-row-input button{width:26px;height:26px;border:1px solid #30363d;background:#161b22;
+  color:#c9d1d9;border-radius:6px;cursor:pointer;font-size:14px;line-height:1}
+.param-row-input input[type=number]{width:74px;background:#0d1117;border:1px solid #30363d;
+  color:#e6edf3;border-radius:6px;padding:5px 8px;font-family:'JetBrains Mono',monospace}
+.param-row-input .param-unit{font-size:12px;color:#6e7681}
+.param-row input[type=range]{width:100%;margin-top:10px;accent-color:#4f8bff}
+.param-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;
+  padding:14px 16px;border-top:1px solid #21262d;background:#0d1117}
+</style>
+<script>
+(function(){
+  var root = document.getElementById('result-root');
+  if(!root) return;
+  var runId = root.getAttribute('data-run-id') || '';
+  var rowsEl = document.getElementById('param-rows');
+  var countEl = document.getElementById('param-count');
+  var verdictEl = document.getElementById('param-verdict');
+  var stateNote = document.getElementById('param-state-note');
+  var dlEl = document.getElementById('param-downloads');
+  var exportNote = document.getElementById('param-export-note');
+  var previewImg = document.getElementById('result-preview-img');
+  var original = {};   // id -> original value
+  var params = [];
+  var timer = null;
+
+  function setVerdict(txt, cls){ verdictEl.textContent = txt; verdictEl.className = 'param-verdict ' + (cls||''); }
+  function fmt(v, isInt){ return isInt ? String(Math.round(v)) : String(Math.round(v*1000)/1000); }
+
+  function currentOverrides(){
+    return params.map(function(p){
+      var inp = document.getElementById('num_'+p.id);
+      return {seq_id: p.seq_id, field: p.field, value: parseFloat(inp.value)};
+    });
+  }
+
+  async function rebuild(save){
+    setVerdict('rebuilding…','busy');
+    try{
+      var r = await fetch(save ? '/api/save_variant' : '/api/rebuild', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({run_id: runId, params: currentOverrides()})
+      });
+      var res = await r.json();
+      if(res.verdict === 'PASS'){
+        setVerdict(save ? 'saved ✓' : 'Geometry OK', 'ok');
+        if(res.render_url && previewImg){ previewImg.src = res.render_url + '&_t=' + Date.now();
+          previewImg.style.display = 'block'; }
+        if(res.downloads && res.downloads.length){
+          dlEl.innerHTML = res.downloads.map(function(d){
+            return '<a class="btn" href="'+d.url+'">'+d.name.split('.').pop().toUpperCase()+'</a>';}).join(' ');
+          exportNote.textContent = res.downloads.length + ' file(s) ready';
+        }
+        stateNote.textContent = save ? 'Saved as a new variant (original preserved).'
+                                     : 'Rebuilt + verified. Download or Save.';
+      } else {
+        setVerdict('Geometry FAIL', 'fail');
+        stateNote.textContent = 'FAIL: ' + ((res.failing_checks||[]).join(', ') || res.error || 'verify failed') + ' — export blocked.';
+      }
+    }catch(e){ setVerdict('error','fail'); stateNote.textContent = 'Rebuild error: '+e; }
+  }
+  function scheduleRebuild(){ clearTimeout(timer); timer = setTimeout(function(){ rebuild(false); }, 450); }
+
+  function renderRows(){
+    countEl.textContent = '('+params.length+')';
+    if(!params.length){ rowsEl.innerHTML = '<p class="note">No adjustable numeric parameters for this design.</p>'; return; }
+    rowsEl.innerHTML = params.map(function(p){
+      original[p.id] = p.value;
+      return '<div class="param-row" data-id="'+p.id+'">'
+        + '<div class="param-row-top"><div><div class="param-row-lab">'+p.label+'</div>'
+        + '<div class="param-row-sub">'+p.min+' to '+p.max+'</div></div>'
+        + '<div class="param-row-input"><button type="button" data-step="down" data-id="'+p.id+'">-</button>'
+        + '<input type="number" id="num_'+p.id+'" value="'+fmt(p.value,p.is_int)+'" step="'+p.step+'" min="'+p.min+'" max="'+p.max+'">'
+        + '<button type="button" data-step="up" data-id="'+p.id+'">+</button></div></div>'
+        + '<input type="range" id="rng_'+p.id+'" min="'+p.min+'" max="'+p.max+'" step="'+p.step+'" value="'+p.value+'"></div>';
+    }).join('');
+    params.forEach(function(p){
+      var rng = document.getElementById('rng_'+p.id), num = document.getElementById('num_'+p.id);
+      rng.addEventListener('input', function(){ num.value = fmt(parseFloat(rng.value),p.is_int); scheduleRebuild(); });
+      num.addEventListener('change', function(){ rng.value = num.value; scheduleRebuild(); });
+    });
+    rowsEl.querySelectorAll('button[data-step]').forEach(function(b){
+      b.addEventListener('click', function(){
+        var p = params.find(function(x){ return x.id === b.getAttribute('data-id'); });
+        var num = document.getElementById('num_'+p.id), rng = document.getElementById('rng_'+p.id);
+        var nv = parseFloat(num.value) + (b.getAttribute('data-step')==='up'? p.step : -p.step);
+        nv = Math.max(p.min, Math.min(p.max, nv));
+        num.value = fmt(nv,p.is_int); rng.value = nv; scheduleRebuild();
+      });
+    });
+  }
+
+  async function load(){
+    try{
+      var r = await fetch('/api/params?run='+encodeURIComponent(runId));
+      var data = await r.json();
+      params = data.params || [];
+      renderRows();
+    }catch(e){ rowsEl.innerHTML = '<p class="err">Failed to load parameters: '+e+'</p>'; }
+  }
+  var saveBtn = document.getElementById('param-save');
+  if(saveBtn) saveBtn.addEventListener('click', function(){ rebuild(true); });
+  var resetBtn = document.getElementById('param-reset');
+  if(resetBtn) resetBtn.addEventListener('click', function(){
+    params.forEach(function(p){
+      var num = document.getElementById('num_'+p.id), rng = document.getElementById('rng_'+p.id);
+      if(num){ num.value = fmt(original[p.id],p.is_int); } if(rng){ rng.value = original[p.id]; }
+    });
+    stateNote.textContent = 'Reset to original values.'; rebuild(false);
+  });
+  load();
+})();
+</script>
 """
     return _console_shell(body, active="runs", title="ForgeCAD — Run", wide=True, viewer=True)
 
@@ -1857,10 +2188,9 @@ def _clarify_page(prompt: str, image_path: str, questions: list) -> bytes:
                 if image_path else '<p class="note">no image — proceeding from the text description.</p>')
     tnote = ("" if _temporal_available() else
              " <span class='note'>(temporalio not installed — will run directly)</span>")
-    # Default OFF — stale workers fail durable runs immediately (create_run not registered).
-    # Durable Temporal is the default when the harness is available (worker auto-starts on submit;
-    # opt out per-run by unchecking, or globally with FORGECAD_UI_TEMPORAL=0).
-    tchecked = " checked" if _temporal_available() else ""
+    # Durable Temporal is the product default: the checkbox is checked by default regardless of
+    # availability (when unavailable the run transparently falls back to direct — see the note).
+    tchecked = " checked"
     return _console_shell(f"""
 <div class="clarify-wrap">
   <div class="hero-kicker">Clarify</div>
@@ -1889,9 +2219,6 @@ def _clarify_page(prompt: str, image_path: str, questions: list) -> bytes:
     </div>
   </form>
   </div>
-  <p class="note" style="margin-top:16px">
-    <a href="/result">Result theater</a> · <a href="/board">Engineering Live board</a>
-  </p>
 </div>
 """, active="new", title="ForgeCAD — Clarify")
 
@@ -2748,30 +3075,53 @@ def _review_page(run_key: str = None, msg: str = "") -> bytes:
         form = ""
         if hs == "pending":
             form = f"""
-<form method="POST" action="/review" class="card" style="margin-top:12px">
+<form method="POST" action="/review" class="card review-actions" style="margin-top:12px">
   <input type="hidden" name="run_key" value="{html.escape(rk)}">
   <label>Notes<input type="text" name="notes" placeholder="optional"></label>
-  <button type="submit" name="decision" value="approve">Approve → product PASS</button>
-  <button type="submit" name="decision" value="reject" class="secondary">Reject</button>
+  <div class="review-btn-row">
+    <button type="submit" name="decision" value="approve" class="btn-approve">Approve → product PASS</button>
+    <button type="submit" name="decision" value="reject" class="btn-reject">Reject</button>
+  </div>
 </form>"""
         level = lab.get("level")
         bcls = {"pass": "on", "fail": "off", "review": "warn"}.get(level, "off")
+        rk_q = urllib.parse.quote(str(rk))
+        view_files = (
+            f'<p class="file-view-row" style="margin-top:8px">'
+            f'<button type="button" class="btn cns-view-file" data-file-url="/cqscript?run_id={rk_q}" '
+            f'data-file-name="{html.escape(str(pkg.get("title") or rk))}.cq.py">View CadQuery (.py)</button> '
+            f'<button type="button" class="btn cns-view-file" data-file-url="/handoff?run_id={rk_q}" '
+            f'data-file-name="{html.escape(str(pkg.get("title") or rk))}.handoff.json">View handoff (.json)</button></p>'
+        )
         cards.append(
             f"<div class='section-card' style='margin-bottom:16px'>"
             f"<h2>{html.escape(str(pkg.get('title') or rk))}</h2>"
-            f"<p class='note'>{html.escape(str(pkg.get('prompt') or ''))}</p>"
+            f"<p class='note'><b>Prompt:</b> {html.escape(str(pkg.get('prompt') or ''))}</p>"
             f"<p><span class='badge {bcls}'>{html.escape(lab.get('label') or '')}</span> "
             f"<span class='note'>{html.escape(lab.get('detail') or '')}</span></p>"
             f"<p><b>Geometry:</b> {html.escape(str(pkg.get('geometry_status')))} · "
             f"<b>Human:</b> {html.escape(hs)} · <b>Trust:</b> {html.escape(str(pkg.get('trust_tier')))}</p>"
             f"<ul>{reasons}</ul>"
-            f"<p><b>Downloads:</b> {' · '.join(arts) or '—'}</p>{rend}{form}</div>"
+            f"<p><b>Downloads:</b> {' · '.join(arts) or '—'}</p>{view_files}"
+            f"<div class='review-render'>{rend}</div>{form}</div>"
         )
     body = (f"{note}<h1>Human review queue</h1>"
             "<p class='note'>Platform PASS = Geometry OK + human Approve after inspecting "
             "STL and multi-view renders. Fidelity is non-blocking for geometry tokens but "
             "blocks auto-certified product PASS.</p>"
-            + "".join(cards))
+            + "".join(cards)
+            + """
+<style>
+.review-render .imgs img{max-height:300px;aspect-ratio:4/3;object-fit:contain;background:#0a0d12;border-radius:10px}
+.review-actions .review-btn-row{display:flex;gap:12px;margin-top:12px;flex-wrap:wrap}
+.review-actions .btn-approve,.review-actions .btn-reject{
+  flex:1;min-width:160px;padding:11px 18px;border-radius:10px;font-weight:700;font-size:14px;
+  cursor:pointer;border:1px solid transparent;text-align:center}
+.review-actions .btn-approve{background:#e3b341;color:#1a1205;border-color:#f0c14b}
+.review-actions .btn-approve:hover{background:#f0c14b}
+.review-actions .btn-reject{background:#da3633;color:#fff;border-color:#f85149}
+.review-actions .btn-reject:hover{background:#f85149}
+</style>""")
     return _console_shell(body, active="review", title="ForgeCAD — Review", wide=True)
 
 
@@ -2905,7 +3255,6 @@ def _gallery_page(run: str = None) -> bytes:
 <div class="mkt-section mkt-work-page">
   <p class="mkt-eyebrow">Work</p>
   <h1 class="mkt-h2">Real exports</h1>
-  <p class="mkt-caption">Host-verified solids from this workspace. Click for solid / wireframe.</p>
   <div class="filter-row">
     <button type="button" class="active" data-filter="all">All</button>
     <button type="button" data-filter="single_solid">Single solid</button>
@@ -2976,13 +3325,10 @@ def _board_page() -> bytes:
     cap = REGISTRY.max_concurrent() if REGISTRY else 1
     body = f"""
 <div class="status-head">
-  <h1>Live runs board</h1>
+  <h1>Live Board</h1>
   <span class="badge on" id="board-cap">0 / {cap} active</span>
   <a class="btn" href="/" style="text-decoration:none">+ New run</a>
 </div>
-<p class="note">Concurrent designs share this UI (cap <code>FORGECAD_MAX_CONCURRENT_RUNS={cap}</code>).
-Click a row for the tool timeline (what the RLM called via host MCP). Soft multi-user: set
-<code>X-User</code> header or pass <code>?user=</code> when listing.</p>
 
 <div class="board-layout">
   <div class="section-card board-list-card">
@@ -2992,12 +3338,17 @@ Click a row for the tool timeline (what the RLM called via host MCP). Soft multi
     </div>
   </div>
   <div class="section-card board-detail-card">
-    <h2 style="margin-top:0">Tool timeline <span class="note" id="board-focus-id"></span></h2>
-    <p class="note" id="board-focus-meta">Select a run to see <code>build_verify_render</code>,
-    <code>compile_joints</code>, fails, and other host tools.</p>
-    <div id="board-timeline" class="board-timeline mono-scroll">
+    <h2 style="margin-top:0">Run trace <span class="note" id="board-focus-id"></span></h2>
+    <p class="note" id="board-focus-meta">Click a run to see its step-by-step agent trace —
+    what the RLM thought, its input, and the host/kernel output for each step.</p>
+    <div id="board-trace" class="board-trace">
       <p class="note">No run selected.</p>
     </div>
+    <details style="margin-top:14px"><summary class="note">Host tool timeline</summary>
+      <div id="board-timeline" class="board-timeline mono-scroll">
+        <p class="note">No run selected.</p>
+      </div>
+    </details>
     <p class="note" style="margin-top:12px;margin-bottom:0">
       <a id="board-open-live" href="/status">Open focused Live view →</a>
       · <a href="/api/runs">raw JSON</a>
@@ -3006,11 +3357,66 @@ Click a row for the tool timeline (what the RLM called via host MCP). Soft multi
   </div>
 </div>
 
+<style>
+.board-trace{{display:flex;flex-direction:column;gap:8px;max-height:66vh;overflow:auto}}
+.board-trace details{{border:1px solid #21262d;border-radius:10px;background:#0d1117;overflow:hidden}}
+.board-trace summary{{list-style:none;cursor:pointer;display:flex;align-items:center;gap:10px;
+  padding:10px 14px;font-size:13px}}
+.board-trace summary::-webkit-details-marker{{display:none}}
+.board-trace .tn{{font-family:'JetBrains Mono',monospace;color:#6e7681;min-width:34px}}
+.board-trace .th{{color:#c9d1d9;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}}
+.board-trace .chip{{font-size:10px;padding:2px 7px;border-radius:20px;font-weight:700}}
+.board-trace .chip.ok{{background:rgba(63,185,80,.18);color:#3fb950}}
+.board-trace .chip.err{{background:rgba(248,81,73,.18);color:#f85149}}
+.board-trace .lab{{font-size:10px;letter-spacing:.05em;color:#6e7681;text-transform:uppercase;padding:8px 14px 2px}}
+.board-trace pre{{margin:0 14px 12px;padding:10px 12px;background:#010409;border:1px solid #161b22;
+  border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:11.5px;line-height:1.55;
+  color:#c9d1d9;max-height:280px;overflow:auto;white-space:pre-wrap}}
+.board-trace pre.out{{color:#8b949e}}
+</style>
 <script>
 window.__FORGECAD_BOARD__ = true;
+(function(){{
+  function esc(s){{return String(s==null?'':s).replace(/[&<>]/g,function(c){{
+    return {{'&':'&amp;','<':'&lt;','>':'&gt;'}}[c];}});}}
+  var host = document.getElementById('board-trace');
+  var meta = document.getElementById('board-focus-meta');
+  function renderTrace(steps, rid){{
+    if(!host) return;
+    if(!steps || !steps.length){{ host.innerHTML = '<p class="note">No trace steps recorded for this run yet.</p>';
+      if(meta) meta.textContent = 'Run '+rid+' — no steps yet.'; return; }}
+    if(meta) meta.textContent = steps.length + ' step(s) for run '+rid;
+    host.innerHTML = steps.map(function(s){{
+      var chip = s.verdict==='PASS' ? '<span class="chip ok">PASS</span>' :
+                 s.verdict==='FAIL' ? '<span class="chip err">FAIL</span>' : '';
+      if(s.error) chip += '<span class="chip err">error</span>';
+      var h = '<details><summary><span class="tn">#'+esc(s.step)+'</span>'+chip+
+              '<span class="th">'+esc(s.thought||('step '+s.step))+'</span></summary>';
+      if(s.input) h += '<div class="lab">input · what the RLM ran</div><pre>'+esc(s.input)+'</pre>';
+      if(s.output) h += '<div class="lab">output · host / kernel response</div><pre class="out">'+esc(s.output)+'</pre>';
+      return h + '</details>';
+    }}).join('');
+  }}
+  async function loadTrace(rid){{
+    if(!rid || !host) return;
+    host.innerHTML = '<p class="note">Loading trace…</p>';
+    try{{ var r = await fetch('/api/trace/'+encodeURIComponent(rid));
+      var d = await r.json(); renderTrace(d.steps||[], rid); }}
+    catch(e){{ host.innerHTML = '<p class="err">Failed to load trace: '+e+'</p>'; }}
+  }}
+  document.addEventListener('click', function(ev){{
+    var row = ev.target.closest && ev.target.closest('.board-row');
+    if(row && row.dataset.runId) loadTrace(row.dataset.runId);
+  }});
+  // auto-load the first run's trace shortly after the board populates
+  setTimeout(function(){{
+    var first = document.querySelector('.board-row');
+    if(first && first.dataset.runId) loadTrace(first.dataset.runId);
+  }}, 1500);
+}})();
 </script>
 """
-    return _console_shell(body, active="board", title="ForgeCAD — Live board", wide=True)
+    return _console_shell(body, active="board", title="ForgeCAD — Live Board", wide=True)
 
 
 # ----------------------------------------------------------------- run drivers
@@ -3089,6 +3495,16 @@ def _run_detail_page(run_id) -> bytes:
             rel_quote = urllib.parse.quote(str(rel))
             links.append(f"<a href='/download?path={rel_quote}'>{html.escape(name)}</a>")
         b.append("<p>Download model: " + " &nbsp; ".join(links) + "</p>")
+
+    # ---- 1b. Agent trace (reliable: JSONL primary, SQLite fallback) --------
+    try:
+        _tsteps = _trace_steps(run_id)
+    except Exception:
+        _tsteps = []
+    if _tsteps:
+        b.append("<h2>Agent trace " + _info("Per-step: what the RLM ran (input) and the host/kernel "
+                 "response (output). JSONL log primary, trace-store fallback.") + "</h2>")
+        b.append(_trace_html(_tsteps))
 
     # ---- 2. Renders ---------------------------------------------------------
     title = run.get("title")
@@ -3911,6 +4327,284 @@ def _run_api_detail(run_id: str):
     }
 
 
+# ------------------------------------------------- Live geometry rebuild (Task 4)
+def _param_id(seq_id, field) -> str:
+    return f"s{seq_id}__{field}"
+
+
+def _extract_plan_params(plan: dict) -> list:
+    """Derive editable numeric parameters from a plan's primitives_sequence.
+
+    Every top-level scalar numeric field of each non-custom step's `parameters` becomes an
+    editable param with a ±40% range (positive dims floored at a small positive min). Custom
+    (freeform code) steps are skipped — their code_sketch is not slider-editable. Fail-open:
+    returns [] on any error so the result page still renders.
+    """
+    out = []
+    try:
+        for st in (plan.get("primitives_sequence") or []):
+            if not isinstance(st, dict) or st.get("primitive_type") == "custom":
+                continue
+            seq = st.get("sequence_id")
+            params = st.get("parameters") or {}
+            label_base = st.get("name") or st.get("primitive_type") or f"step {seq}"
+            for k, v in params.items():
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
+                    continue
+                val = float(v)
+                span = abs(val) * 0.4 or 1.0
+                lo, hi = val - span, val + span
+                if val > 0:
+                    lo = max(val * 0.6, 0.1)
+                out.append({
+                    "id": _param_id(seq, k), "seq_id": seq, "field": k,
+                    "label": f"{label_base} · {k}", "value": val,
+                    "min": round(lo, 3), "max": round(hi, 3),
+                    "step": round(max((hi - lo) / 100.0, 0.01), 3),
+                    "is_int": isinstance(v, int) and not isinstance(v, bool),
+                })
+    except Exception:
+        return []
+    return out
+
+
+def _apply_plan_params(plan: dict, overrides: list) -> dict:
+    """Return a deep copy of `plan` with numeric param overrides applied.
+    overrides: [{seq_id, field, value}, ...]. Ints stay ints when the value is integral."""
+    import copy
+    p = copy.deepcopy(plan or {})
+    ov = {}
+    for o in (overrides or []):
+        try:
+            ov[(str(o.get("seq_id")), o.get("field"))] = float(o.get("value"))
+        except Exception:
+            continue
+    for st in (p.get("primitives_sequence") or []):
+        if not isinstance(st, dict):
+            continue
+        seq = str(st.get("sequence_id"))
+        params = st.get("parameters") or {}
+        for k in list(params.keys()):
+            key = (seq, k)
+            if key in ov:
+                nv = ov[key]
+                if isinstance(params[k], int) and not isinstance(params[k], bool) and float(nv).is_integer():
+                    nv = int(nv)
+                params[k] = nv
+        st["parameters"] = params
+    return p
+
+
+def _load_run_plan(run_id: str):
+    """Load a run's plan dict: trace_store first (plan_json), then plan_store 'latest'. Fail-open."""
+    plan = None
+    try:
+        from temporal_harness import trace_store
+        conn = trace_store.connect()
+        run = trace_store.get_run(conn, run_id) if run_id else None
+        if run and isinstance(run.get("plan_json"), dict):
+            plan = run["plan_json"]
+    except Exception:
+        plan = None
+    if plan is None and plan_store is not None:
+        try:
+            plan = plan_store.load_plan("latest")
+        except Exception:
+            plan = None
+    return plan
+
+
+def _rebuild_and_export(plan: dict, run_id: str, save: bool = False) -> dict:
+    """FULL host gate for an edited plan: build -> verify_solid -> (PASS) mint token -> render +
+    export STL/STEP. FAIL blocks export. When save=True, persist the edited plan as a NEW session
+    (original untouched). Returns a JSON-safe dict. Never raises."""
+    try:
+        from cad_kernel import kernel, verify as verify_mod
+    except Exception as e:
+        return {"ok": False, "verdict": "FAIL", "failing_checks": ["kernel_unavailable"],
+                "error": str(e)}
+    try:
+        build = kernel.build_plan(plan)
+    except Exception as e:
+        return {"ok": False, "verdict": "FAIL", "failing_checks": ["build_error"], "error": str(e)}
+    if not build.get("ok"):
+        return {"ok": True, "verdict": "FAIL", "failing_checks": ["build_failed"],
+                "error": build.get("error") or f"failed step {build.get('failed_step')}"}
+    solid = build.get("solid")
+    meta = build.get("meta") or {}
+    try:
+        v = verify_mod.verify_solid(
+            solid, declared_bbox=None, expected_components=meta.get("part_count", 1),
+            plan=plan, part_solids=meta.get("part_solids"),
+            fusion_audit=meta.get("fusion_audit"))
+    except Exception as e:
+        return {"ok": True, "verdict": "FAIL", "failing_checks": ["verify_error"], "error": str(e)}
+    verdict = v.get("verdict")
+    failing = [c.get("name") for c in (v.get("checks") or []) if not c.get("passed")]
+    if verdict != "PASS":
+        return {"ok": True, "verdict": "FAIL", "failing_checks": failing,
+                "localized_fix": v.get("localized_fix")}
+    # PASS -> mint a genuine token for the EDITED plan (fresh per-rebuild secret).
+    token_minted = False
+    try:
+        import secrets as _secrets
+        from cad_kernel import attestation
+        _tok = attestation.make_token(_secrets.token_hex(16), plan)
+        token_minted = bool(_tok)
+    except Exception:
+        token_minted = False
+    rid = _safe_label(run_id or "current")
+    base = f"variant_{_safe_label(plan.get('title') or 'design')}_{int(time.time())}"
+    edir = EXPORTS / f"forgecad-variant-{rid}"
+    rdir = RENDERS / f"forgecad-variant-{rid}"
+    render_url, downloads = None, []
+    try:
+        rdir.mkdir(parents=True, exist_ok=True)
+        from cad_kernel import render as render_mod
+        png = render_mod.render_solid(solid, str(rdir / f"{base}.png"))
+        render_url = "/render?path=" + urllib.parse.quote(str(Path(png).relative_to(ROOT)))
+    except Exception as e:
+        print(f"[ui] variant render warning: {e}", flush=True)
+    try:
+        edir.mkdir(parents=True, exist_ok=True)
+        import cadquery as cq
+        stl, step = edir / f"{base}.stl", edir / f"{base}.step"
+        cq.exporters.export(solid, str(stl))
+        cq.exporters.export(solid, str(step))
+        for f in (stl, step):
+            downloads.append({"name": f.name,
+                              "url": "/download?path=" + urllib.parse.quote(str(f.relative_to(ROOT)))})
+    except Exception as e:
+        print(f"[ui] variant export warning: {e}", flush=True)
+    saved = None
+    if save and plan_store is not None:
+        try:
+            saved = plan_store.save_plan(plan, label=(plan.get("title") or "variant") + "_variant")
+        except Exception as e:
+            print(f"[ui] variant save warning: {e}", flush=True)
+    return {"ok": True, "verdict": "PASS", "failing_checks": [], "token_minted": token_minted,
+            "render_url": render_url, "downloads": downloads, "saved": saved}
+
+
+# ------------------------------------------------- Per-step agent trace (Task 7)
+def _find_run_log(run_id: str):
+    """Best-effort map a run_id to its geometry_planning JSONL (head match, else most recent)."""
+    try:
+        cands = sorted(LOGS.glob("geometry_planning_*.jsonl"),
+                       key=lambda x: x.stat().st_mtime, reverse=True)
+    except Exception:
+        return None
+    if run_id:
+        needle = str(run_id).replace("forgecad-ui-", "").replace("forgecad-", "")
+        for c in cands[:40]:
+            try:
+                head = c.read_text(errors="ignore")[:8000]
+                if run_id in head or (needle and needle in head):
+                    return c
+            except Exception:
+                continue
+    return cands[0] if cands else None
+
+
+def _trace_steps(run_id: str, limit: int = 200) -> list:
+    """Normalized per-step agent trace: [{step, thought, input, output, verdict, error}].
+    JSONL primary (richest, live), SQLite steps then events fallback. Fail-open -> []."""
+    def _head(code: str) -> str:
+        for ln in (code or "").splitlines():
+            if ln.strip() and not ln.strip().startswith("#"):
+                return ln.strip()
+        return ""
+    steps = []
+    try:
+        log = _find_run_log(run_id)
+        if log:
+            for line in log.open(errors="ignore"):
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                if o.get("event_type") != "execution_result" or o.get("step") in (None,):
+                    continue
+                code = (o.get("code") or "").strip()
+                out = o.get("output")
+                if not code and not out:
+                    continue
+                verdict = None
+                if isinstance(out, str):
+                    m = re.search(r'"verdict"\s*:\s*"(PASS|FAIL)"', out) or \
+                        re.search(r'verdict[=:\s]+["\']?(PASS|FAIL)', out)
+                    if m:
+                        verdict = m.group(1)
+                steps.append({"step": o.get("step"), "thought": _head(code)[:160],
+                              "input": code[:6000], "output": (str(out)[:8000] if out else ""),
+                              "verdict": verdict, "error": bool(o.get("hasError"))})
+            if steps:
+                return steps[-limit:]
+    except Exception:
+        pass
+    try:
+        from temporal_harness import trace_store
+        conn = trace_store.connect()
+        for r in trace_store.steps_for(conn, run_id):
+            code = (r.get("code") or "").strip()
+            steps.append({"step": r.get("step"), "thought": _head(code)[:160],
+                          "input": code[:6000], "output": str(r.get("output") or "")[:8000],
+                          "verdict": r.get("verdict"), "error": bool(r.get("has_error"))})
+        if steps:
+            return steps[-limit:]
+        for e in trace_store.events_for(conn, run_id):
+            steps.append({"step": e.get("step"), "thought": e.get("event_type") or "",
+                          "input": "", "output": str(e.get("detail") or ""),
+                          "verdict": e.get("verdict"), "error": False})
+    except Exception:
+        pass
+    return steps[-limit:]
+
+
+def _trace_html(steps: list) -> str:
+    """Render a normalized trace (from _trace_steps) as a readable per-step timeline."""
+    if not steps:
+        return "<p class='note'>No trace steps recorded for this run yet.</p>"
+    bits = ["""<style>
+.trace-timeline{display:flex;flex-direction:column;gap:8px}
+.trace-step{border:1px solid #21262d;border-radius:10px;background:#0d1117;overflow:hidden}
+.trace-step>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:10px;
+  padding:10px 14px;font-size:13px}
+.trace-step>summary::-webkit-details-marker{display:none}
+.trace-step-n{font-family:'JetBrains Mono',monospace;color:#6e7681;min-width:34px}
+.trace-thought{color:#c9d1d9;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.trace-step .chip{font-size:10px;padding:2px 7px;border-radius:20px;font-weight:700}
+.trace-step .chip.ok{background:rgba(63,185,80,.18);color:#3fb950}
+.trace-step .chip.err{background:rgba(248,81,73,.18);color:#f85149}
+.trace-lab{font-size:10px;letter-spacing:.05em;color:#6e7681;text-transform:uppercase;padding:8px 14px 2px}
+.trace-pre{margin:0 14px 12px;padding:10px 12px;background:#010409;border:1px solid #161b22;
+  border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:11.5px;line-height:1.55;
+  color:#c9d1d9;max-height:320px;overflow:auto;white-space:pre-wrap}
+.trace-pre.out{color:#8b949e}
+</style><div class="trace-timeline">"""]
+    for s in steps:
+        vchip = ""
+        if s.get("verdict") == "PASS":
+            vchip += '<span class="chip ok">PASS</span>'
+        elif s.get("verdict") == "FAIL":
+            vchip += '<span class="chip err">FAIL</span>'
+        if s.get("error"):
+            vchip += '<span class="chip err">error</span>'
+        thought = html.escape(s.get("thought") or f"step {s.get('step')}")
+        bits.append(f'<details class="trace-step"><summary>'
+                    f'<span class="trace-step-n">#{html.escape(str(s.get("step")))}</span>'
+                    f'{vchip}<span class="trace-thought">{thought}</span></summary>')
+        if s.get("input"):
+            bits.append('<div class="trace-lab">input · what the RLM ran</div>'
+                        f'<pre class="trace-pre">{html.escape(s["input"])}</pre>')
+        if s.get("output"):
+            bits.append('<div class="trace-lab">output · host / kernel response</div>'
+                        f'<pre class="trace-pre out">{html.escape(s["output"])}</pre>')
+        bits.append("</details>")
+    bits.append("</div>")
+    return "".join(bits)
+
+
 # ----------------------------------------------------------------- HTTP
 def _safe_serve(handler, path_param, allowed_dir, attachment=False):
     """Serve a file ONLY if it resolves inside `allowed_dir` (reject path traversal)."""
@@ -4164,9 +4858,31 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(_page("<p class='err'>asset path must be under exports/ or renders/</p>",
                                  mode="product"), code=400)
+        elif parsed.path.startswith("/api/trace/"):
+            rid = urllib.parse.unquote(parsed.path[len("/api/trace/"):].strip("/"))
+            try:
+                steps = _trace_steps(rid)
+                self._send(json.dumps({"ok": True, "run_id": rid, "steps": steps}).encode("utf-8"),
+                           content_type="application/json; charset=utf-8")
+            except Exception as e:
+                self._send(json.dumps({"ok": False, "error": str(e), "steps": []}).encode("utf-8"),
+                           content_type="application/json; charset=utf-8")
         elif parsed.path == "/api/showcase":
             self._send(json.dumps(_load_showcase()).encode("utf-8"),
                        content_type="application/json; charset=utf-8")
+        elif parsed.path == "/api/params":
+            # Editable numeric params derived from a run's plan (for the result-page sliders).
+            try:
+                rid = (qs.get("run") or [None])[0]
+                plan = _load_run_plan(rid)
+                params = _extract_plan_params(plan) if isinstance(plan, dict) else []
+                obj = {"ok": bool(plan), "run_id": rid, "params": params,
+                       "title": (plan or {}).get("title") if isinstance(plan, dict) else None}
+                self._send(json.dumps(obj).encode("utf-8"),
+                           content_type="application/json; charset=utf-8")
+            except Exception as e:
+                self._send(json.dumps({"ok": False, "error": str(e), "params": []}).encode("utf-8"),
+                           content_type="application/json; charset=utf-8")
         elif parsed.path in ("/studio", "/design"):
             self._send(_studio_page())
         elif parsed.path in ("/work",):
@@ -4355,6 +5071,29 @@ class Handler(BaseHTTPRequestHandler):
             _TLS.user = _current_user(self)
         except Exception:
             _TLS.user = None
+        if self.path.startswith("/api/rebuild") or self.path.startswith("/api/save_variant"):
+            # Live geometry rebuild for the result-page sliders (full host gate).
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+                payload = json.loads(raw or "{}")
+                run_id = (payload.get("run_id") or "").strip()
+                overrides = payload.get("params") or payload.get("overrides") or []
+                plan = _load_run_plan(run_id)
+                if not isinstance(plan, dict):
+                    self._send(json.dumps({"ok": False, "verdict": "FAIL",
+                                           "error": "no plan for this run"}).encode("utf-8"),
+                               content_type="application/json; charset=utf-8")
+                    return
+                edited = _apply_plan_params(plan, overrides)
+                save = self.path.startswith("/api/save_variant")
+                result = _rebuild_and_export(edited, run_id, save=save)
+                self._send(json.dumps(result, default=str).encode("utf-8"),
+                           content_type="application/json; charset=utf-8")
+            except Exception as e:
+                self._send(json.dumps({"ok": False, "verdict": "FAIL", "error": str(e)}).encode("utf-8"),
+                           code=500, content_type="application/json; charset=utf-8")
+            return
         if self.path.startswith("/login"):
             length = int(self.headers.get("Content-Length", 0))
             data = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))

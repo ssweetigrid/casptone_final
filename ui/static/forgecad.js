@@ -734,6 +734,19 @@
     addDl("STEP", item.step);
     addDl("CadQuery", item.cq);
     addDl("Handoff JSON", item.handoff);
+    // View (popup) buttons — console.js binds [data-file-url] to the preview modal.
+    function addView(label, path, name) {
+      if (!path) return;
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn cns-view-file";
+      b.textContent = label;
+      b.setAttribute("data-file-url", "/download?path=" + encodeURIComponent(path));
+      b.setAttribute("data-file-name", name);
+      dls.appendChild(b);
+    }
+    addView("View CadQuery", item.cq, (item.title || "design") + ".cq.py");
+    addView("View JSON", item.handoff, (item.title || "design") + ".handoff.json");
 
     var stlHost = document.getElementById("drawer-stl");
     var fb = document.getElementById("drawer-fallback");
