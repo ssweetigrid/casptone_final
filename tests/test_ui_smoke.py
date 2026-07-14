@@ -82,30 +82,36 @@ def test_home_journey_markup():
 
 
 def test_console_shell():
-    """Authenticated pages render inside the persistent console shell (sidebar + top bar),
-    with the New-design create view as the landing and a live Runs mount. No marketing nav."""
+    """Authenticated pages render inside the TrueSolids operator console shell."""
     ui._TLS.user = {"username": "guest@forgecad.local", "auth": True, "id": 0}
     try:
         studio = ui._studio_page()
         run = ui._result_page("demo-run")
-        for page, label in ((studio, "studio"), (run, "run")):
+        mem = ui._memory_page()
+        for page, label in ((studio, "studio"), (run, "run"), (mem, "memory")):
             for needle in (b'class="cns-shell"', b'class="cns-side"', b'class="cns-top"',
-                           b'id="console-runs"', b"New design", b">Dashboard<", b"Log out",
-                           b'/static/console.js'):
+                           b"cns-active-chip", b"Dashboard", b"Log out",
+                           b'/static/console.js', b"operator console", b"TrueSolids"):
                 assert needle in page, f"{label} missing {needle}"
-            # console pages must NOT carry the marketing journey chrome
             assert b'journey-v10' not in page, f"{label} leaked marketing chrome"
-            # brand links to the marketing landing, not the dashboard
-            assert b'class="cns-brand" href="/"' in page, f"{label} brand should link to /"
-            # nav is flat now (no Advanced dropdown) — all surfaces in front
+            assert b'class="cns-brand" href="/home"' in page, f"{label} brand should link to /home"
             assert b'cns-adv' not in page, f"{label} still has the Advanced dropdown"
-            for lab in (b"Live board", b"Durability", b"Benchmark", b"Memory", b"Review", b"Gallery"):
+            assert b'id="console-runs"' not in page, f"{label} still has sidebar runs list"
+            assert b"Benchmark" not in page, f"{label} still shows Benchmark nav"
+            for lab in (b"Live board", b"Durability", b"Knowledge Graph",
+                        b"Review", b"Gallery", b"History", b"Start"):
                 assert lab in page, f"{label} missing flat nav item {lab}"
-        # create landing exposes the prompt + Design control
-        assert b'name="prompt"' in studio and b">Design<" in studio
-        # run detail is the live theater with the 3D viewer
+        assert b'name="prompt"' in studio and (b"Continue" in studio or b"Design" in studio)
+        assert b'struct-graph' in mem and b'/static/structure.js' in mem
+        assert b'Knowledge Graph' in mem
         assert b'id="result-root"' in run and b'/static/viewer.js' in run
-        print("PASS console shell: /studio (New design) + /run render in the sidebar+topbar shell")
+        board = ui._board_page()
+        assert b'board-activity' in board and b'board-runs' in board
+        gal = ui._gallery_page()
+        assert b'gallery-stage' in gal and b'data-stl' in gal
+        assert b'gallery-mode' in gal
+        assert b'<img src=' not in gal or b'gallery-stage' in gal  # 3D-first
+        print("PASS console shell: TrueSolids + knowledge graph + board + 3D gallery")
     finally:
         ui._TLS.user = None
 

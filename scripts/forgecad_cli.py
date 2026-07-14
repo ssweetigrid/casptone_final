@@ -170,7 +170,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         else:
             _spawn("temporal",
                    ["temporal", "server", "start-dev",
-                    "--port", str(tport), "--ui-port", str(uiport)],
+                    "--port", str(tport), "--ui-port", str(uiport),
+                    "--db-filename", str(PID_DIR / "temporal_dev.db")],
                    env, "forgecad_temporal.log")
             for _ in range(40):
                 if not _port_free(tport):

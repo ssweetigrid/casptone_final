@@ -68,6 +68,15 @@ open http://127.0.0.1:8765/me        # My usage (tokens / cost)
 # in-process direct run. If Temporal isn't up, runs auto-fall-back to direct (still saved to the
 # console history, but not shown in the Temporal Web UI).
 #
+# Temporal history PERSISTS across restarts: `forgecad up` runs `temporal server start-dev` with a
+# persistent DB (.forgecad/temporal_dev.db), so durable workflows stay in the Temporal Web UI after
+# down/up. (Each machine has its OWN Temporal server — the Temporal Web UI shows the workflows YOU
+# ran on THIS machine. Teammates see the shared run HISTORY in the console, below.)
+#
+# Teammates on a fresh clone see the same run history in the console (Runs / Dashboard / Durability):
+# the trace store (temporal_harness/forgecad_traces.db) and registry (sessions/ui_runs.json) are
+# committed as a seed. Regenerate/refresh with:  python -m temporal_harness.ingest
+#
 # Concurrent Temporal runs: ONE long-lived worker hosts MANY workflows.
 # NEVER restart the worker while jobs are running (that fails sibling runs via heartbeat timeout).
 # Upgrade worker only when idle: Temporal page Stop→Start, or:

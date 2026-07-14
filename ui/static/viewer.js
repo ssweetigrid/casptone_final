@@ -387,6 +387,15 @@
             pivot.add(mesh);
             inst.mesh = mesh;
 
+            // XYZ axes at part origin — only after mesh exists (opts.axes defaults false)
+            var axisLen = Math.max(bs.radius * 0.55, maxDim * scale * 0.25, 12);
+            var axes = new THREE.AxesHelper(axisLen);
+            axes.position.set(0, 0, 0); // mesh-local origin (bbox center after geometry.center())
+            axes.visible = opts.axes === true;
+            mesh.add(axes);
+            inst.axes = axes;
+            inst.showAxes = opts.axes === true;
+
             // Copper edge wireframe overlay (cleaner than material.wireframe).
             var edges = new THREE.EdgesGeometry(geometry, 24);
             var wireMat = new THREE.LineBasicMaterial({
@@ -496,6 +505,13 @@
       setAutoRotate: function (on) {
         inst.autoSpin = !!on;
       },
+      setAxes: function (on) {
+        // Axes only exist as children of the mesh — never invent an empty origin gizmo.
+        inst.showAxes = !!on;
+        if (inst.axes) {
+          inst.axes.visible = !!on && !!inst.mesh;
+        }
+      },
       resetView: function () {
         if (global.THREE) frameObject(inst, global.THREE);
       },
@@ -526,14 +542,22 @@
     });
   }
 
+  function setAxes(container, on) {
+    var inst = instances.get(container);
+    if (!inst) return;
+    apiFor(container, inst).setAxes(on);
+  }
+
   global.ForgeCADStage = {
     mount: mount,
     setMode: setMode,
+    setAxes: setAxes,
     unmount: unmount,
   };
   global.ForgeCADViewer = {
     mount: legacyMount,
     setMode: setMode,
+    setAxes: setAxes,
     unmount: unmount,
   };
 })(typeof window !== "undefined" ? window : this);

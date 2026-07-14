@@ -1165,6 +1165,411 @@ def learning_report() -> dict:
     }
 
 
+def hierarchy_payload(
+    level: int = 0,
+    *,
+    object_key: str = None,
+    card_id: str = None,
+    role: str = None,
+) -> dict:
+    """Drill-down structure memory: object types → cards → parts → primitives.
+
+    level 0: object_key clusters (what we build)
+    level 1: structure cards under an object_key
+    level 2: parts/roles on a card
+    level 3: primitives (+ mates involving that role)
+    """
+    try:
+        level = int(level)
+    except Exception:
+        level = 0
+    level = max(0, min(3, level))
+    cards = [c for c in list_cards() if not c.get("excluded")]
+    ok = (object_key or "").strip()
+    cid = (card_id or "").strip()
+    role_f = (role or "").strip()
+
+    breadcrumb = [{"level": 0, "label": "All objects", "params": {}}]
+
+    if level == 0:
+        by_ok: Dict[str, List[dict]] = defaultdict(list)
+        for c in cards:
+            k = (c.get("object_key") or "custom").strip() or "custom"
+            by_ok[k].append(c)
+        nodes = []
+        for k, group in sorted(by_ok.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            n_appr = sum(1 for c in group if c.get("human_approved"))
+            n_ff = sum(1 for c in group if c.get("contains_freeform") or c.get("freeform_roles"))
+            confs = [float(c.get("confidence") or 0) for c in group if c.get("confidence") is not None]
+            nodes.append({
+                "id": f"object:{k}",
+                "kind": "object",
+                "label": k,
+                "n_cards": len(group),
+                "n_approved": n_appr,
+                "n_freeform": n_ff,
+                "avg_confidence": round(sum(confs) / len(confs), 3) if confs else None,
+                "titles": [(c.get("title") or c.get("card_id")) for c in group[:4]],
+                "color": _object_color(k),
+                "drill": {"level": 1, "object_key": k},
+            })
+        return {
+            "ok": True,
+            "level": 0,
+            "level_name": "object_types",
+            "breadcrumb": breadcrumb,
+            "nodes": nodes,
+            "n_nodes": len(nodes),
+            "detail": {"n_object_types": len(nodes), "n_cards": len(cards)},
+        }
+
+    if level == 1:
+        if not ok:
+            return {"ok": False, "error": "object_key required for level 1", "level": 1}
+        breadcrumb.append({"level": 1, "label": ok, "params": {"object_key": ok}})
+        group = [c for c in cards if (c.get("object_key") or "") == ok
+                 or ok.lower() in (c.get("title") or "").lower()]
+        nodes = []
+        for c in group:
+            topo = c.get("topology") or {}
+            parts = topo.get("parts") or []
+            nodes.append({
+                "id": f"card:{c.get('card_id')}",
+                "kind": "card",
+                "label": (c.get("title") or c.get("card_id") or "card")[:60],
+                "card_id": c.get("card_id"),
+                "object_key": c.get("object_key"),
+                "confidence": c.get("confidence"),
+                "human_approved": bool(c.get("human_approved")),
+                "contains_freeform": bool(c.get("contains_freeform") or c.get("freeform_roles")),
+                "assembly_kind": c.get("assembly_kind"),
+                "n_parts": len(parts),
+                "n_mates": len(topo.get("edges") or []),
+                "source_run": c.get("source_run"),
+                "drill": {"level": 2, "object_key": ok, "card_id": c.get("card_id")},
+            })
+        return {
+            "ok": True,
+            "level": 1,
+            "level_name": "structure_cards",
+            "breadcrumb": breadcrumb,
+            "object_key": ok,
+            "nodes": nodes,
+            "n_nodes": len(nodes),
+            "detail": {"object_key": ok, "n_cards": len(nodes)},
+        }
+
+    if level == 2:
+        if not cid:
+            return {"ok": False, "error": "card_id required for level 2", "level": 2}
+        card = load_card(cid)
+        if not card:
+            return {"ok": False, "error": f"card not found: {cid}", "level": 2}
+        ok = ok or (card.get("object_key") or "")
+        breadcrumb.append({"level": 1, "label": ok or "objects", "params": {"object_key": ok}})
+        breadcrumb.append({
+            "level": 2,
+            "label": (card.get("title") or cid)[:40],
+            "params": {"object_key": ok, "card_id": cid},
+        })
+        topo = card.get("topology") or {}
+        nodes = []
+        for p in topo.get("parts") or []:
+            r = p.get("role") or "part"
+            prims = p.get("primitive_types") or []
+            nodes.append({
+                "id": f"part:{cid}:{r}",
+                "kind": "part",
+                "label": r,
+                "role": r,
+                "count": p.get("count") or 1,
+                "primitive_types": prims,
+                "n_primitives": len(prims),
+                "freeform": bool(p.get("freeform")),
+                "pattern": p.get("pattern"),
+                "example_names": p.get("example_names") or [],
+                "drill": {"level": 3, "object_key": ok, "card_id": cid, "role": r},
+            })
+        return {
+            "ok": True,
+            "level": 2,
+            "level_name": "parts",
+            "breadcrumb": breadcrumb,
+            "object_key": ok,
+            "card_id": cid,
+            "card_title": card.get("title"),
+            "nodes": nodes,
+            "n_nodes": len(nodes),
+            "detail": {
+                "card_id": cid,
+                "title": card.get("title"),
+                "assembly_kind": card.get("assembly_kind"),
+                "confidence": card.get("confidence"),
+                "human_approved": bool(card.get("human_approved")),
+                "n_parts": len(nodes),
+                "n_mates": len(topo.get("edges") or []),
+            },
+        }
+
+    # level 3 — primitives for a part role
+    if not cid or not role_f:
+        return {"ok": False, "error": "card_id and role required for level 3", "level": 3}
+    card = load_card(cid)
+    if not card:
+        return {"ok": False, "error": f"card not found: {cid}", "level": 3}
+    ok = ok or (card.get("object_key") or "")
+    breadcrumb.append({"level": 1, "label": ok or "objects", "params": {"object_key": ok}})
+    breadcrumb.append({
+        "level": 2,
+        "label": (card.get("title") or cid)[:40],
+        "params": {"object_key": ok, "card_id": cid},
+    })
+    breadcrumb.append({
+        "level": 3,
+        "label": role_f,
+        "params": {"object_key": ok, "card_id": cid, "role": role_f},
+    })
+    topo = card.get("topology") or {}
+    part = None
+    for p in topo.get("parts") or []:
+        if (p.get("role") or "") == role_f:
+            part = p
+            break
+    if part is None:
+        return {"ok": False, "error": f"role not found: {role_f}", "level": 3}
+    prims = part.get("primitive_types") or []
+    nodes = []
+    for i, pt in enumerate(prims):
+        nodes.append({
+            "id": f"prim:{cid}:{role_f}:{i}:{pt}",
+            "kind": "primitive",
+            "label": pt,
+            "primitive_type": pt,
+            "role": role_f,
+            "freeform": bool(part.get("freeform")) or pt == "custom",
+            "pattern": part.get("pattern"),
+            "drill": None,  # leaf
+        })
+    if not nodes:
+        nodes.append({
+            "id": f"prim:{cid}:{role_f}:empty",
+            "kind": "primitive",
+            "label": "(no primitive recorded)",
+            "primitive_type": None,
+            "role": role_f,
+            "freeform": bool(part.get("freeform")),
+            "empty": True,
+            "drill": None,
+        })
+    mates = []
+    for e in topo.get("edges") or []:
+        if e.get("from_role") == role_f or e.get("to_role") == role_f:
+            mates.append({
+                "from_role": e.get("from_role"),
+                "to_role": e.get("to_role"),
+                "joint": e.get("joint"),
+                "at": e.get("at"),
+                "my_anchor": e.get("my_anchor"),
+            })
+    return {
+        "ok": True,
+        "level": 3,
+        "level_name": "primitives",
+        "breadcrumb": breadcrumb,
+        "object_key": ok,
+        "card_id": cid,
+        "role": role_f,
+        "nodes": nodes,
+        "n_nodes": len(nodes),
+        "mates": mates,
+        "detail": {
+            "role": role_f,
+            "count": part.get("count") or 1,
+            "freeform": bool(part.get("freeform")),
+            "pattern": part.get("pattern"),
+            "example_names": part.get("example_names") or [],
+            "primitive_types": prims,
+            "n_mates": len(mates),
+            "card_title": card.get("title"),
+        },
+    }
+
+
+def _role_color(role: str) -> str:
+    """Stable distinct color for a part role (HSL → hex)."""
+    h = int(hashlib.md5((role or "x").encode("utf-8")).hexdigest()[:8], 16)
+    hue = h % 360
+    # vivid but readable on dark UI
+    sat, light = 62, 58
+    # convert HSL to RGB roughly
+    import colorsys
+    r, g, b = colorsys.hls_to_rgb(hue / 360.0, light / 100.0, sat / 100.0)
+    return "#{:02x}{:02x}{:02x}".format(int(r * 255), int(g * 255), int(b * 255))
+
+
+def _object_color(object_key: str) -> str:
+    h = int(hashlib.md5((object_key or "obj").encode("utf-8")).hexdigest()[:8], 16)
+    hue = h % 360
+    import colorsys
+    r, g, b = colorsys.hls_to_rgb(hue / 360.0, 0.55, 0.65)
+    return "#{:02x}{:02x}{:02x}".format(int(r * 255), int(g * 255), int(b * 255))
+
+
+def _edge_style(joint: str = None, at: str = None, self_mate: bool = False) -> dict:
+    joint = (joint or "flush").lower()
+    at = (at or "").lower()
+    if self_mate:
+        return {"color": "#2ee6c5", "dashes": True, "width": 1.5, "label_prefix": "self"}
+    styles = {
+        "flush": {"color": "#e8a04a", "dashes": False, "width": 2},
+        "coaxial": {"color": "#7dd3fc", "dashes": False, "width": 2},
+        "hinge": {"color": "#a78bfa", "dashes": True, "width": 2},
+        "slide": {"color": "#f472b6", "dashes": True, "width": 1.5},
+        "bolt": {"color": "#fbbf24", "dashes": False, "width": 2.5},
+    }
+    st = dict(styles.get(joint, {"color": "#94a3b8", "dashes": False, "width": 1.5}))
+    # tint by anchor face
+    if "top" in at or "bottom" in at:
+        st["color"] = st.get("color") or "#e8a04a"
+    if "left" in at or "right" in at:
+        st.setdefault("dashes", False)
+    st["label_prefix"] = joint
+    return st
+
+
+def object_topology_graph(object_key: str = None, card_id: str = None) -> dict:
+    """Relation graph for Knowledge Graph: part roles + mate edges from structure cards.
+
+    If card_id is set, use that design only. Else merge all cards for object_key.
+    """
+    ok = (object_key or "").strip()
+    cid = (card_id or "").strip()
+    cards = [c for c in list_cards() if not c.get("excluded")]
+    chosen = []
+    if cid:
+        c = load_card(cid)
+        if c:
+            chosen = [c]
+            ok = ok or (c.get("object_key") or "")
+    elif ok:
+        chosen = [c for c in cards if (c.get("object_key") or "") == ok]
+    else:
+        return {"ok": False, "error": "object_key or card_id required"}
+
+    if not chosen:
+        return {
+            "ok": True,
+            "object_key": ok,
+            "card_id": cid or None,
+            "nodes": [],
+            "edges": [],
+            "cards": [],
+            "n_nodes": 0,
+            "n_edges": 0,
+        }
+
+    # role aggregation
+    roles: Dict[str, dict] = {}
+    edge_keys = set()
+    edges_out = []
+    card_summaries = []
+    for c in chosen:
+        topo = c.get("topology") or {}
+        card_summaries.append({
+            "card_id": c.get("card_id"),
+            "title": c.get("title"),
+            "confidence": c.get("confidence"),
+            "human_approved": bool(c.get("human_approved")),
+            "assembly_kind": c.get("assembly_kind"),
+            "n_parts": len(topo.get("parts") or []),
+            "n_mates": len(topo.get("edges") or []),
+            "contains_freeform": bool(c.get("contains_freeform") or c.get("freeform_roles")),
+            "build_outline": c.get("build_outline") or [],
+            "constraints": c.get("constraints") or [],
+        })
+        for p in topo.get("parts") or []:
+            role = p.get("role") or "part"
+            ent = roles.setdefault(role, {
+                "id": f"role:{role}",
+                "kind": "part",
+                "label": role,
+                "role": role,
+                "count": 0,
+                "primitive_types": set(),
+                "freeform": False,
+                "color": _role_color(role),
+            })
+            ent["count"] += int(p.get("count") or 1)
+            for pt in (p.get("primitive_types") or []):
+                ent["primitive_types"].add(pt)
+            if p.get("freeform"):
+                ent["freeform"] = True
+        for e in topo.get("edges") or []:
+            fr, to = e.get("from_role"), e.get("to_role")
+            if not fr or not to:
+                continue
+            key = (fr, to, e.get("joint"), e.get("at"))
+            if key in edge_keys:
+                continue
+            edge_keys.add(key)
+            self_mate = fr == to
+            st = _edge_style(e.get("joint"), e.get("at"), self_mate=self_mate)
+            edges_out.append({
+                "id": f"e:{fr}:{to}:{len(edges_out)}",
+                "from": f"role:{fr}",
+                "to": f"role:{to}",
+                "from_role": fr,
+                "to_role": to,
+                "joint": e.get("joint") or "flush",
+                "at": e.get("at"),
+                "my_anchor": e.get("my_anchor"),
+                "kind": "MATES",
+                "color": st["color"],
+                "dashes": st["dashes"],
+                "width": st["width"],
+                "label": f"{st['label_prefix']}" + (f"@{e.get('at')}" if e.get("at") else ""),
+            })
+
+    nodes = []
+    for role, ent in roles.items():
+        nodes.append({
+            "id": ent["id"],
+            "kind": "part",
+            "label": ent["label"],
+            "role": role,
+            "count": ent["count"],
+            "primitive_types": sorted(ent["primitive_types"]),
+            "n_primitives": len(ent["primitive_types"]),
+            "freeform": ent["freeform"],
+            "color": ent["color"],
+        })
+
+    primary = chosen[0]
+    return {
+        "ok": True,
+        "object_key": ok,
+        "object_color": _object_color(ok),
+        "card_id": cid or (primary.get("card_id") if len(chosen) == 1 else None),
+        "merged": len(chosen) > 1 and not cid,
+        "n_cards": len(chosen),
+        "cards": card_summaries,
+        "title": primary.get("title") if len(chosen) == 1 else f"{ok} ({len(chosen)} designs)",
+        "assembly_kind": primary.get("assembly_kind"),
+        "constraints": primary.get("constraints") or [],
+        "build_outline": primary.get("build_outline") or [],
+        "nodes": nodes,
+        "edges": edges_out,
+        "n_nodes": len(nodes),
+        "n_edges": len(edges_out),
+        "legend": {
+            "flush": "face mate / flush attach",
+            "self": "self-mate (same role)",
+            "coaxial": "axis-aligned mate",
+            "freeform": "custom / freeform part",
+        },
+    }
+
+
 def graph_payload(object_key_filter: str = None) -> dict:
     """JSON for colorful /memory graph: design nodes, role nodes, MATES + USED_FROM edges."""
     cards = list_cards()

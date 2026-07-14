@@ -80,6 +80,16 @@ def decide(run_key: str, decision: str, notes: str = "") -> Dict[str, Any]:
     except Exception as e:
         saved["structure_memory"] = {"ok": False, "error": str(e)}
 
+    # Gallery: product PASS → show in Gallery; reject → drop if present. Fail-open.
+    try:
+        import gallery_store as _gs
+        if saved.get("human_status") == "approved":
+            saved["gallery"] = _gs.add_from_review_package(saved)
+        else:
+            saved["gallery"] = _gs.remove_run_key(run_key)
+    except Exception as e:
+        saved["gallery"] = {"ok": False, "error": str(e)}
+
     return saved
 
 

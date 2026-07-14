@@ -1,656 +1,117 @@
 <!DOCTYPE html>
 <html lang="en">
-
 <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>ForgeCAD — Architecture Stack</title>
-    <style>
-        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap');
-
-        :root {
-            --amber: #F2B233;
-            --amber-dim: #D9A02E;
-            --ink: #18181B;
-            --paper: #FAFAF9;
-            --card: #fff;
-            --border: #E4E2DC;
-            --title: #B07A0F;
-            --sub: #78787A;
-            --green: #16A34A;
-            --red: #DC2626;
-            --blue: #2563EB;
-        }
-
-        * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-        }
-
-        html,
-        body {
-            background: #0F0F11;
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
-        }
-
-        .slide {
-            width: 1600px;
-            min-height: 900px;
-            margin: 20px auto;
-            background: var(--paper);
-            padding: 32px 44px 24px 44px;
-            border-radius: 10px;
-            box-shadow: 0 6px 28px rgba(0, 0, 0, .25);
-            display: flex;
-            flex-direction: column;
-        }
-
-        /* header */
-        .hdr {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            padding-bottom: 16px;
-            border-bottom: 2px solid var(--border);
-            margin-bottom: 18px;
-        }
-
-        .hdr-left {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-        }
-
-        .logo {
-            width: 32px;
-            height: 32px;
-            background: var(--amber);
-            border-radius: 5px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 16px;
-            font-weight: 900;
-            color: #241a00;
-        }
-
-        .hdr h1 {
-            font-size: 32px;
-            font-weight: 900;
-            color: var(--ink);
-            letter-spacing: -.5px;
-        }
-
-        .hdr h1 span {
-            color: var(--sub);
-            font-weight: 500;
-            font-size: 17px;
-            margin-left: 10px;
-        }
-
-        .hdr-right {
-            font-size: 12px;
-            color: var(--sub);
-            text-align: right;
-            line-height: 1.4;
-        }
-
-        .hdr-right strong {
-            color: var(--ink);
-        }
-
-        /* row grid */
-        .row {
-            display: grid;
-            grid-template-columns: 190px 1fr;
-            gap: 12px;
-            margin-bottom: 8px;
-            align-items: stretch;
-        }
-
-        .row .cards {
-            display: grid;
-            gap: 8px;
-        }
-
-        /* arrow */
-        .arrow {
-            display: flex;
-            justify-content: center;
-            margin: 2px 0 2px 202px;
-        }
-
-        .arrow .a {
-            width: 2px;
-            height: 10px;
-            background: var(--border);
-            position: relative;
-        }
-
-        .arrow .a::after {
-            content: '';
-            position: absolute;
-            bottom: -1px;
-            left: 50%;
-            transform: translateX(-50%);
-            border-left: 4px solid transparent;
-            border-right: 4px solid transparent;
-            border-top: 4px solid var(--border);
-        }
-
-        /* label */
-        .lbl {
-            border-radius: 7px;
-            padding: 12px 14px;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            min-height: 64px;
-        }
-
-        .lbl.amber {
-            background: var(--amber);
-        }
-
-        .lbl.dark {
-            background: var(--ink);
-        }
-
-        .lbl.green {
-            background: var(--green);
-        }
-
-        .lbl.blue {
-            background: #1D4ED8;
-        }
-
-        .lbl .ln {
-            font-size: 13px;
-            font-weight: 800;
-            letter-spacing: .7px;
-            line-height: 1.15;
-            text-transform: uppercase;
-        }
-
-        .lbl .ls {
-            font-size: 11px;
-            font-weight: 600;
-            margin-top: 3px;
-            line-height: 1.25;
-        }
-
-        .lbl.amber .ln {
-            color: #241a00;
-        }
-
-        .lbl.amber .ls {
-            color: #6e5410;
-        }
-
-        .lbl.dark .ln {
-            color: #fff;
-        }
-
-        .lbl.dark .ls {
-            color: var(--amber);
-        }
-
-        .lbl.green .ln {
-            color: #fff;
-        }
-
-        .lbl.green .ls {
-            color: #D9F99D;
-        }
-
-        .lbl.blue .ln {
-            color: #fff;
-        }
-
-        .lbl.blue .ls {
-            color: #93C5FD;
-        }
-
-        /* card */
-        .card {
-            background: var(--card);
-            border: 1px solid var(--border);
-            border-radius: 7px;
-            padding: 10px 12px;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            min-height: 62px;
-        }
-
-        .card .ct {
-            font-size: 13px;
-            font-weight: 800;
-            color: var(--title);
-            line-height: 1.15;
-        }
-
-        .card .cs {
-            font-size: 11px;
-            color: var(--sub);
-            margin-top: 3px;
-            font-weight: 500;
-            line-height: 1.25;
-        }
-
-        .card.ag {
-            border-left: 3px solid var(--green);
-        }
-
-        .card.ag .ct {
-            color: #15803D;
-        }
-
-        .card.ar {
-            border-left: 3px solid var(--red);
-        }
-
-        .card.ar .ct {
-            color: var(--red);
-        }
-
-        .card.ab {
-            border-left: 3px solid var(--blue);
-        }
-
-        .card.ab .ct {
-            color: var(--blue);
-        }
-
-        .g5 {
-            grid-template-columns: repeat(5, 1fr);
-        }
-
-        .g4 {
-            grid-template-columns: repeat(4, 1fr);
-        }
-
-        .g3 {
-            grid-template-columns: repeat(3, 1fr);
-        }
-
-        /* divider */
-        .div {
-            margin: 6px 0 6px 202px;
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
-
-        .div .tag {
-            font-size: 9px;
-            font-weight: 700;
-            letter-spacing: 1.2px;
-            text-transform: uppercase;
-            color: var(--sub);
-            white-space: nowrap;
-        }
-
-        .div .line {
-            flex: 1;
-            height: 1px;
-            background: var(--border);
-        }
-
-        /* platform bar */
-        .plat {
-            display: grid;
-            grid-template-columns: 1fr 1fr 1fr;
-            gap: 10px;
-            margin-top: auto;
-            padding-top: 14px;
-            border-top: 2px solid var(--border);
-        }
-
-        .pbox {
-            background: var(--card);
-            border: 1px solid var(--border);
-            border-radius: 8px;
-            padding: 10px 14px;
-        }
-
-        .pbox .pt {
-            font-size: 11px;
-            font-weight: 800;
-            color: var(--ink);
-            letter-spacing: .5px;
-            text-transform: uppercase;
-            margin-bottom: 6px;
-        }
-
-        .chips {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 5px;
-        }
-
-        .chip {
-            background: #F4F4F5;
-            border: 1px solid #E4E4E7;
-            border-radius: 4px;
-            padding: 4px 8px;
-            font-size: 10.5px;
-            font-weight: 600;
-            color: #3F3F46;
-        }
-
-        .chip.a {
-            background: var(--amber);
-            border-color: var(--amber-dim);
-            color: #241a00;
-        }
-
-        .chip.d {
-            background: var(--ink);
-            border-color: var(--ink);
-            color: #fff;
-        }
-
-        /* footer */
-        .ftr {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            margin-top: 12px;
-            color: #A1A1AA;
-            font-size: 11px;
-        }
-
-        .ftr .brand {
-            color: var(--ink);
-            font-weight: 700;
-            font-size: 12px;
-        }
-
-        .ftr .brand span {
-            color: var(--sub);
-            font-weight: 500;
-        }
-
-        .ftr .bar {
-            width: 60px;
-            height: 5px;
-            background: var(--amber);
-            border-radius: 3px;
-            margin-left: 8px;
-            display: inline-block;
-            vertical-align: middle;
-        }
-    </style>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>ForgeCAD — Architecture</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap');
+:root{--amber:#F2B233;--amber-dim:#D9A02E;--ink:#18181B;--paper:#FAFAF9;--card:#fff;--border:#E4E2DC;--sub:#6B6B6E;--green:#16A34A;--blue:#2563EB;}
+*{box-sizing:border-box;margin:0;padding:0;}
+html,body{background:#0F0F11;font-family:'Inter',-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;}
+.slide{width:1280px;margin:24px auto;background:var(--paper);padding:40px 56px;border-radius:12px;box-shadow:0 6px 28px rgba(0,0,0,.25);}
+.hdr{display:flex;align-items:center;justify-content:space-between;padding-bottom:20px;border-bottom:2px solid var(--border);}
+.hdr-left{display:flex;align-items:center;gap:14px;}
+.logo{width:38px;height:38px;background:var(--amber);border-radius:8px;display:flex;align-items:center;justify-content:center;font-size:20px;font-weight:900;color:#241a00;}
+.hdr h1{font-size:30px;font-weight:900;color:var(--ink);letter-spacing:-.5px;}
+.hdr h1 span{color:var(--sub);font-weight:500;font-size:16px;margin-left:10px;}
+.hdr-right{font-size:12.5px;color:var(--sub);text-align:right;line-height:1.5;}
+.hdr-right strong{color:var(--ink);}
+/* one idea */
+.idea{margin:22px 0 26px;background:linear-gradient(90deg,#FEF3C7,#FFFBEB);border:1px solid var(--amber-dim);border-left:5px solid var(--amber);border-radius:10px;padding:16px 22px;}
+.idea b{color:var(--ink);font-size:18px;font-weight:800;}
+.idea span{color:#6e5410;font-size:14px;font-weight:600;}
+/* pipeline */
+.flow{display:flex;flex-direction:column;gap:0;}
+.stage{display:grid;grid-template-columns:210px 1fr;gap:18px;align-items:center;}
+.badge{border-radius:10px;padding:16px 18px;min-height:82px;display:flex;flex-direction:column;justify-content:center;}
+.badge .n{font-size:11px;font-weight:800;letter-spacing:1px;opacity:.8;}
+.badge .t{font-size:20px;font-weight:900;letter-spacing:-.3px;line-height:1.1;margin-top:2px;}
+.badge .f{font-size:11px;font-weight:600;margin-top:5px;opacity:.9;}
+.badge.amber{background:var(--amber);color:#241a00;}
+.badge.dark{background:var(--ink);color:#fff;}
+.badge.dark .n{color:var(--amber);opacity:1;}
+.badge.green{background:var(--green);color:#fff;}
+.badge.blue{background:var(--blue);color:#fff;}
+.body{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px 18px;min-height:82px;display:flex;flex-direction:column;justify-content:center;gap:9px;}
+.body.tguard{border-left:4px solid var(--green);}
+.line{font-size:15px;font-weight:600;color:var(--ink);line-height:1.4;}
+.line em{font-style:normal;color:var(--sub);font-weight:500;}
+.chips{display:flex;flex-wrap:wrap;gap:6px;}
+.chip{background:#F4F4F5;border:1px solid #E4E4E7;border-radius:5px;padding:3px 9px;font-size:11px;font-weight:600;color:#3F3F46;}
+.chip.a{background:var(--amber);border-color:var(--amber-dim);color:#241a00;}
+.chip.d{background:var(--ink);border-color:var(--ink);color:#fff;}
+.chip.g{background:#DCFCE7;border-color:#86EFAC;color:#15803D;}
+.arrow{grid-column:1 / -1;display:flex;justify-content:center;padding:7px 0;}
+.arrow svg{color:var(--border);}
+.ftr{display:flex;justify-content:space-between;align-items:center;margin-top:26px;padding-top:16px;border-top:2px solid var(--border);color:#A1A1AA;font-size:11.5px;}
+.ftr .tech{display:flex;gap:6px;flex-wrap:wrap;}
+.ftr .brand{color:var(--ink);font-weight:800;font-size:13px;}
+.ftr .brand span{color:var(--sub);font-weight:500;}
+</style>
 </head>
-
 <body>
-    <div class="slide">
+<div class="slide">
+  <div class="hdr">
+    <div class="hdr-left"><div class="logo">F</div><h1>ForgeCAD<span>Architecture</span></h1></div>
+    <div class="hdr-right"><strong>Text / image → verified, manufacturable CAD</strong><br/>Five stages, one trust chain</div>
+  </div>
 
-        <!-- HEADER -->
-        <div class="hdr">
-            <div class="hdr-left">
-                <div class="logo">F</div>
-                <h1>ForgeCAD<span>Architecture Stack</span></h1>
-            </div>
-            <div class="hdr-right">
-                <strong>Text / Image → Verified 3D CAD</strong><br />
-                Agent designs in-loop · Host owns the verdict
-            </div>
-        </div>
+  <div class="idea"><b>The agent proposes. The host builds, grades, and guarantees.</b><br/>
+    <span>The model can draft geometry but can never certify it — a fixed host battery mints the verdict.</span></div>
 
-        <!-- ROW 1: WEB UI -->
-        <div class="row">
-            <div class="lbl amber">
-                <div class="ln">Web UI</div>
-                <div class="ls">ui_server.py · Local HTTP</div>
-            </div>
-            <div class="cards g5">
-                <div class="card">
-                    <div class="ct">Design & Clarify</div>
-                    <div class="cs">Prompt + reference image → ≤3 questions → launch run</div>
-                </div>
-                <div class="card">
-                    <div class="ct">Live Board</div>
-                    <div class="cs">Multi-run timeline · tool calls · agent code · real-time status</div>
-                </div>
-                <div class="card">
-                    <div class="ct">Human Review</div>
-                    <div class="cs">Approve / reject with STL viewer + render + verification report</div>
-                </div>
-                <div class="card">
-                    <div class="ct">Usage Dashboard</div>
-                    <div class="cs">Per-user token counts · estimated cost · run history</div>
-                </div>
-                <div class="card">
-                    <div class="ct">Benchmark</div>
-                    <div class="cs">Scorecard across prompt suites · trace browser · analytics</div>
-                </div>
-            </div>
-        </div>
+  <div class="flow">
 
-        <div class="arrow">
-            <div class="a"></div>
-        </div>
-
-        <!-- ROW 2: ORCHESTRATOR -->
-        <div class="row">
-            <div class="lbl dark">
-                <div class="ln">Orchestrator</div>
-                <div class="ls">orchestrator.py · Trusted host</div>
-            </div>
-            <div class="cards g4">
-                <div class="card">
-                    <div class="ct">Prompt Assembly</div>
-                    <div class="cs">Injects: core skill + primitives guide + CadQuery idioms + freeform prior + form
-                        brief + edit-mode plan</div>
-                </div>
-                <div class="card">
-                    <div class="ct">MCP Server Wiring</div>
-                    <div class="cs">Spawns geometry_kernel & host_tools as child processes with per-run env (signing
-                        secret, intent, paths)</div>
-                </div>
-                <div class="card">
-                    <div class="ct">Run Configuration</div>
-                    <div class="cs">run.yaml: model selection · call budgets · token caps · USD cap · temperature</div>
-                </div>
-                <div class="card">
-                    <div class="ct">Concurrency Control</div>
-                    <div class="cs">Geometry slot semaphore (geometry_slot.py) + run registry capacity enforcement</div>
-                </div>
-            </div>
-        </div>
-
-        <div class="arrow">
-            <div class="a"></div>
-        </div>
-
-        <!-- ROW 3: fast-rlm RUNTIME -->
-        <div class="row">
-            <div class="lbl amber">
-                <div class="ln">fast-rlm Runtime</div>
-                <div class="ls">Deno + Pyodide WASM sandbox</div>
-            </div>
-            <div class="cards g4">
-                <div class="card ab">
-                    <div class="ct">Stateful Agent REPL</div>
-                    <div class="cs">fast-rlm.run() — the LLM drafts a GeometryPlan, calls MCP tools, reads verdicts,
-                        iterates, then FINALs</div>
-                </div>
-                <div class="card">
-                    <div class="ct">host_tools MCP</div>
-                    <div class="cs">validate_plan · compile_joints · merge_subplans · load_skill · ask_user · CadQuery
-                        KB lookup</div>
-                </div>
-                <div class="card">
-                    <div class="ct">geometry_kernel MCP</div>
-                    <div class="cs">build_verify_render (one-shot build → verify → render → fidelity) · checkpoint
-                        banking</div>
-                </div>
-                <div class="card ar">
-                    <div class="ct">Freeform Sandbox</div>
-                    <div class="cs">cq_lint static check → isolated subprocess (_custom_runner.py) → BREP result → 30s
-                        timeout</div>
-                </div>
-            </div>
-        </div>
-
-        <div class="arrow">
-            <div class="a"></div>
-        </div>
-
-        <!-- ROW 4: CAD KERNEL -->
-        <div class="row">
-            <div class="lbl dark">
-                <div class="ln">CAD Kernel</div>
-                <div class="ls">cad_kernel/ · CadQuery + OpenCascade</div>
-            </div>
-            <div class="cards g5">
-                <div class="card">
-                    <div class="ct">Build (kernel.py)</div>
-                    <div class="cs">Primitives from templates · contour builders (loft / revolve / sweep / twist) ·
-                        freeform custom code</div>
-                </div>
-                <div class="card">
-                    <div class="ct">Placement & Attach</div>
-                    <div class="cs">Bounding-box anchors · mate normals · gap-aware flush snap · slide projection onto
-                        mating plane</div>
-                </div>
-                <div class="card">
-                    <div class="ct">Joint Compiler</div>
-                    <div class="cs">Topology graph → plan steps: flush · member · coaxial · point · insertion
-                        (joint_compile.py)</div>
-                </div>
-                <div class="card">
-                    <div class="ct">Robust Booleans</div>
-                    <div class="cs">Heal + escalating fuzzy tolerance · volume audit against dropped-body failures</div>
-                </div>
-                <div class="card">
-                    <div class="ct">Render (render.py)</div>
-                    <div class="cs">Headless matplotlib: front / side / top / iso views with labeled X/Y/Z axis triads
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <div class="div"><span class="tag">Trust Chain</span>
-            <div class="line"></div>
-        </div>
-
-        <!-- ROW 5: VERIFICATION -->
-        <div class="row">
-            <div class="lbl green">
-                <div class="ln">Verification</div>
-                <div class="ls">verify.py · fidelity.py · attestation.py</div>
-            </div>
-            <div class="cards g5">
-                <div class="card ag">
-                    <div class="ct">Schema Validation</div>
-                    <div class="cs">Pydantic model validators: IDs, rationales, parameter constraints, pattern rules
-                        (geometry_plan.py)</div>
-                </div>
-                <div class="card ag">
-                    <div class="ct">Geometry Battery</div>
-                    <div class="cs">Watertight · positive volume · component count · self-intersection · no dropped body
-                        (verify_solid)</div>
-                </div>
-                <div class="card ag">
-                    <div class="ct">Assembly Coherence</div>
-                    <div class="cs">Contact graph (union-find) · mating gate (interpenetration band) · snap-to-contact
-                        repair</div>
-                </div>
-                <div class="card ag">
-                    <div class="ct">Size & Fidelity</div>
-                    <div class="cs">User-stated dimension ± 15% gate · vision model judges form against immutable intent
-                        (advisory)</div>
-                </div>
-                <div class="card ar">
-                    <div class="ct">HMAC Token Gate</div>
-                    <div class="cs">Per-run secret × canonical geometry hash. Post-FINAL authoritative rebuild — pass or
-                        discard, no repair</div>
-                </div>
-            </div>
-        </div>
-
-        <div class="arrow">
-            <div class="a"></div>
-        </div>
-
-        <!-- ROW 6: DURABILITY & OUTPUT -->
-        <div class="row">
-            <div class="lbl blue">
-                <div class="ln">Durability & Output</div>
-                <div class="ls">temporal_harness/ · exports/</div>
-            </div>
-            <div class="cards g5">
-                <div class="card">
-                    <div class="ct">Temporal Workflows</div>
-                    <div class="cs">Opt-in durable orchestration: create → clarify → design → finalize → export → ingest
-                        (retriable)</div>
-                </div>
-                <div class="card">
-                    <div class="ct">Trace Store & Analytics</div>
-                    <div class="cs">SQLite: per-run records · success rates · failing checks · cost trends · object-type
-                        breakdown</div>
-                </div>
-                <div class="card">
-                    <div class="ct">Best-Effort Checkpoint</div>
-                    <div class="cs">Banks the best sound candidate during the run — promoted on budget exhaustion so we
-                        never deliver nothing</div>
-                </div>
-                <div class="card">
-                    <div class="ct">CAD Exports</div>
-                    <div class="cs">STL mesh · STEP B-Rep · handoff.json (parametric features + placement) ·
-                        reconstructed CadQuery script</div>
-                </div>
-                <div class="card">
-                    <div class="ct">Trust Tier</div>
-                    <div class="cs">"certified" = geometry + form pass · "needs_review" = freeform or form-reject →
-                        human review required</div>
-                </div>
-            </div>
-        </div>
-
-        <!-- PLATFORM BAR -->
-        <div class="plat">
-            <div class="pbox">
-                <div class="pt">Data Contracts</div>
-                <div class="chips">
-                    <span class="chip a">GeometryPlan (Pydantic)</span>
-                    <span class="chip">primitives.json — 40+ shape types</span>
-                    <span class="chip">Joint IR (schemas/joints.py)</span>
-                    <span class="chip">run.yaml config</span>
-                </div>
-            </div>
-            <div class="pbox">
-                <div class="pt">Knowledge & Skills</div>
-                <div class="chips">
-                    <span class="chip">core · joints · freeform · patterns · assembly</span>
-                    <span class="chip">CadQuery KB pack (ops + examples + selectors)</span>
-                    <span class="chip">MeshLib KB pack</span>
-                </div>
-            </div>
-            <div class="pbox">
-                <div class="pt">Runtime Stack</div>
-                <div class="chips">
-                    <span class="chip d">fast-rlm (Deno + Pyodide WASM)</span>
-                    <span class="chip d">CadQuery / OpenCascade (OCCT)</span>
-                    <span class="chip d">MeshLib</span>
-                    <span class="chip d">Gemini Vision (fidelity critic)</span>
-                    <span class="chip">Python 3.11 · Docker · Temporal</span>
-                </div>
-            </div>
-        </div>
-
-        <!-- FOOTER -->
-        <div class="ftr">
-            <div>Privileged and confidential</div>
-            <div class="brand">ForgeCAD <span>/ The agent owns the design loop · The host owns the verification
-                    verdict</span><span class="bar"></span></div>
-        </div>
-
+    <div class="stage">
+      <div class="badge amber"><div class="n">STAGE 1</div><div class="t">Describe</div><div class="f">Web UI · ui_server.py</div></div>
+      <div class="body">
+        <div class="line">Say what you need in plain words — add a reference image if you have one. A short clarify step pins the non‑negotiables.</div>
+        <div class="chips"><span class="chip">natural language</span><span class="chip">optional image</span><span class="chip">≤3 clarifying Qs</span></div>
+      </div>
     </div>
-</body>
+    <div class="arrow"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 4v16M6 14l6 6 6-6"/></svg></div>
 
+    <div class="stage">
+      <div class="badge dark"><div class="n">STAGE 2</div><div class="t">Propose</div><div class="f">RLM agent · orchestrator.py</div></div>
+      <div class="body">
+        <div class="line">A reasoning agent (fast‑rlm in a Deno + Pyodide sandbox) drafts a structured <b>GeometryPlan</b> and iterates. <em>It proposes — it never grades its own geometry.</em></div>
+        <div class="chips"><span class="chip d">fast-rlm</span><span class="chip">GeometryPlan</span><span class="chip">MCP tools</span></div>
+      </div>
+    </div>
+    <div class="arrow"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 4v16M6 14l6 6 6-6"/></svg></div>
+
+    <div class="stage">
+      <div class="badge dark"><div class="n">STAGE 3</div><div class="t">Build</div><div class="f">Host kernel · cad_kernel/</div></div>
+      <div class="body">
+        <div class="line">A deterministic CAD kernel constructs the solid — certified primitives, contour builders, joints, and sandboxed freeform code. <em>Repeatable geometry, not a lucky render.</em></div>
+        <div class="chips"><span class="chip d">CadQuery / OpenCascade</span><span class="chip">primitives + joints</span><span class="chip">freeform sandbox</span></div>
+      </div>
+    </div>
+    <div class="arrow"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 4v16M6 14l6 6 6-6"/></svg></div>
+
+    <div class="stage">
+      <div class="badge green"><div class="n">STAGE 4 · THE VERDICT</div><div class="t">Verify</div><div class="f">verify.py · attestation.py</div></div>
+      <div class="body tguard">
+        <div class="line">One fixed battery on every solid — <b>watertight · one body · clean mate · right size</b> — then an unforgeable HMAC proof token. <em>Fail loud, never silent. No token, no pass.</em></div>
+        <div class="chips"><span class="chip g">geometry battery</span><span class="chip g">HMAC proof token</span><span class="chip g">advisory form critic</span></div>
+      </div>
+    </div>
+    <div class="arrow"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 4v16M6 14l6 6 6-6"/></svg></div>
+
+    <div class="stage">
+      <div class="badge blue"><div class="n">STAGE 5</div><div class="t">Deliver</div><div class="f">exports/ · temporal_harness/</div></div>
+      <div class="body">
+        <div class="line">Manufacturable files — STL, STEP and CadQuery — plus a human <b>Approve</b> for product PASS. Durable Temporal runs keep full, persisted history.</div>
+        <div class="chips"><span class="chip">STL · STEP · CadQuery</span><span class="chip">human approve = PASS</span><span class="chip">Temporal history</span></div>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="ftr">
+    <div class="tech"><span class="chip d">fast-rlm (Deno+Pyodide)</span><span class="chip d">CadQuery / OCCT</span><span class="chip d">MeshLib</span><span class="chip d">Gemini vision critic</span><span class="chip">Temporal</span></div>
+    <div class="brand">ForgeCAD <span>/ agent designs · host verifies</span></div>
+  </div>
+</div>
+</body>
 </html>

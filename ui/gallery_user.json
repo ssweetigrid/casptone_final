@@ -1,0 +1,74 @@
+[
+  {
+    "id": "approved-ui-1783769352485",
+    "title": "Mug with Handle",
+    "blurb": "Human-approved product PASS.",
+    "tags": [
+      "approved",
+      "single_solid"
+    ],
+    "render": "renders/forgecad-ui-1783769352485/output_Mug_with_Handle.png",
+    "stl": "exports/forgecad-ui-1783769352485/output_Mug_with_Handle.stl",
+    "step": "exports/forgecad-ui-1783769352485/output_Mug_with_Handle.step",
+    "handoff": "exports/forgecad-ui-1783769352485/output_Mug_with_Handle.handoff.json",
+    "cq": "exports/forgecad-ui-1783769352485/output_Mug_with_Handle.cq.py",
+    "hero": false,
+    "source": "human_approve",
+    "run_key": "ui-1783769352485",
+    "approved_at": 1783988420.992199
+  },
+  {
+    "id": "approved-ui-1783710907",
+    "title": "Office Chair",
+    "blurb": "Human-approved product PASS.",
+    "tags": [
+      "approved",
+      "assembly"
+    ],
+    "render": "renders/forgecad-ui-1783710907/output_Office_Chair.png",
+    "stl": "exports/forgecad-ui-1783710907/output_Office_Chair.stl",
+    "step": "exports/forgecad-ui-1783710907/output_Office_Chair.step",
+    "handoff": "exports/forgecad-ui-1783710907/output_Office_Chair.handoff.json",
+    "cq": "exports/forgecad-ui-1783710907/output_Office_Chair.cq.py",
+    "hero": false,
+    "source": "human_approve",
+    "run_key": "ui-1783710907",
+    "approved_at": 1783988397.35487
+  },
+  {
+    "id": "approved-ui-1783878562028",
+    "title": "Simple Ring Gear",
+    "blurb": "Human-approved product PASS.",
+    "tags": [
+      "approved",
+      "single_solid"
+    ],
+    "render": "renders/forgecad-ui-1783878562028/output_Simple_Ring_Gear.png",
+    "stl": "exports/forgecad-ui-1783878562028/output_Simple_Ring_Gear.stl",
+    "step": "exports/forgecad-ui-1783878562028/output_Simple_Ring_Gear.step",
+    "handoff": "exports/forgecad-ui-1783878562028/output_Simple_Ring_Gear.handoff.json",
+    "cq": "exports/forgecad-ui-1783878562028/output_Simple_Ring_Gear.cq.py",
+    "hero": false,
+    "source": "human_approve",
+    "run_key": "ui-1783878562028",
+    "approved_at": 1783988385.392135
+  },
+  {
+    "id": "approved-ui-forgecad-l-bracket-60x40-mm-4mm-thick-two-m4-moun-1783986993517",
+    "title": "L-Bracket",
+    "blurb": "Human-approved product PASS.",
+    "tags": [
+      "approved",
+      "single_solid"
+    ],
+    "render": "renders/forgecad-l-bracket-60x40-mm-4mm-thick-two-m4-moun-1783986993517/output_L-Bracket.png",
+    "stl": "exports/forgecad-l-bracket-60x40-mm-4mm-thick-two-m4-moun-1783986993517/output_L-Bracket.stl",
+    "step": "exports/forgecad-l-bracket-60x40-mm-4mm-thick-two-m4-moun-1783986993517/output_L-Bracket.step",
+    "handoff": "exports/forgecad-l-bracket-60x40-mm-4mm-thick-two-m4-moun-1783986993517/output_L-Bracket.handoff.json",
+    "cq": "exports/forgecad-l-bracket-60x40-mm-4mm-thick-two-m4-moun-1783986993517/output_L-Bracket.cq.py",
+    "hero": false,
+    "source": "human_approve",
+    "run_key": "ui-forgecad-l-bracket-60x40-mm-4mm-thick-two-m4-moun-1783986993517",
+    "approved_at": 1783988342.075744
+  }
+]

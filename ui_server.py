@@ -27,6 +27,7 @@ import html
 import json
 import mimetypes
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -49,7 +50,7 @@ STATIC = UI_DIR / "static"
 STATIC.mkdir(parents=True, exist_ok=True)
 SHOWCASE_PATH = UI_DIR / "showcase.json"
 
-print("Starting ForgeCAD UI server, loading 3D kernels (this may take a few seconds)...", flush=True)
+print("Starting TrueSolids UI server, loading 3D kernels (this may take a few seconds)...", flush=True)
 import orchestrator  # noqa: E402
 try:
     import plan_store  # noqa: E402
@@ -143,7 +144,7 @@ def _require_user(handler):
     if u is not None:
         return u
     body = auth_pages.login_body("Please log in to continue.", handler.path) if auth_pages else "<p>login</p>"
-    handler._send(_page(body, title="ForgeCAD — Login"))
+    handler._send(_page(body, title="TrueSolids — Login"))
     return None
 
 
@@ -240,7 +241,7 @@ def _login_page_body(msg: str = "") -> str:
               + auth_pages.login_body("", "/me") + '</details>')
     return f"""
 <div class="login-wrap">
-  <p class="login-brand">ForgeCAD</p>
+  <p class="login-brand">TrueSolids</p>
   <h1 class="login-title">Make it solid.</h1>
   <p class="login-lead">Log in to design, verify and manage your CAD.</p>
   {note}
@@ -530,8 +531,9 @@ def _start_temporal(prompt, qa, image_path):
     _, _, addr = _temporal_grpc_addr()
     tq = os.environ.get("TEMPORAL_TASK_QUEUE", "forgecad")
     ns = os.environ.get("TEMPORAL_NAMESPACE", "default")
-    # Unique id per request (ms + counter-ish) so two submits same second never collide
-    wid = f"forgecad-ui-{int(time.time() * 1000)}"
+    # Readable, unique workflow id: forgecad-<prompt-slug>-<ms> (ms keeps it unique per submit)
+    _slug = re.sub(r"[^a-z0-9]+", "-", (prompt or "design").lower()).strip("-")[:40] or "design"
+    wid = f"forgecad-{_slug}-{int(time.time() * 1000)}"
 
     has_qa = bool(qa)
     # Host clarify only when UI has no answers (never pass empty list with clarify=False)
@@ -555,6 +557,37 @@ def _start_temporal(prompt, qa, image_path):
     except Exception as e:
         print(f"[ui] temporal start failed ({e}); falling back to direct run.")
         return None
+
+
+def _list_temporal_workflows(limit: int = 40):
+    """Workflows that ACTUALLY exist in the live Temporal server (so every link opens).
+    Returns [{"wid","status","start"}], newest first; [] on any failure."""
+    if not _temporal_available():
+        return []
+    import asyncio
+    from temporalio.client import Client
+    _, _, addr = _temporal_grpc_addr()
+    ns = os.environ.get("TEMPORAL_NAMESPACE", "default")
+
+    async def _go():
+        client = await Client.connect(addr, namespace=ns)
+        out = []
+        async for wf in client.list_workflows('WorkflowType = "ForgeCADRunWorkflow"'):
+            st = getattr(wf, "status", None)
+            status = getattr(st, "name", None) or str(st or "")
+            out.append({"wid": wf.id, "status": status.title() if status else "?",
+                        "start": getattr(wf, "start_time", None)})
+            if len(out) >= limit:
+                break
+        return out
+
+    try:
+        wfs = asyncio.run(_go())
+        wfs.sort(key=lambda w: str(w.get("start") or ""), reverse=True)
+        return wfs
+    except Exception as e:
+        print(f"[ui] list_workflows failed: {e}", flush=True)
+        return []
 
 
 def _ensure_temporal_worker() -> bool:
@@ -1019,194 +1052,748 @@ def _tail(path, n=40):
     return ""
 
 
+# ---------------------------------------------------------------------------
+# Skills KB (UI only) — scan skills/kb/*.md. NOT primitives (separate page).
+# Runtime agent recipes stay in skills/*.md + load_skill — untouched.
+# ---------------------------------------------------------------------------
+SKILLS_KB_DIR = ROOT / "skills" / "kb"
+# Prefer this order when files exist; any extra .md files still appear (scan-only).
+_SKILLS_PREFERRED_ORDER = ("joints", "patterns", "assembly")
+_PRIMITIVE_CONTOUR_KEYS = frozenset({
+    "lofted_box", "lofted_sections", "revolved_profile",
+    "swept_circle", "swept_profile",
+})
+_PRIMITIVE_MODIFIERS = (
+    {
+        "name": "fillet",
+        "description": "Round edges of the running solid.",
+        "parameters": {
+            "radius": {"type": "float", "description": "Fillet radius"},
+            "edges": {"type": "str", "description": "all | vertical | top | bottom", "default": "all"},
+        },
+    },
+    {
+        "name": "chamfer",
+        "description": "Bevel edges of the running solid.",
+        "parameters": {
+            "distance": {"type": "float", "description": "Chamfer distance"},
+            "edges": {"type": "str", "description": "all | vertical | top | bottom", "default": "all"},
+        },
+    },
+    {
+        "name": "shell",
+        "description": "Hollow the solid to a wall thickness; open one face.",
+        "parameters": {
+            "thickness": {"type": "float", "description": "Wall thickness"},
+            "face": {"type": "str", "description": "top | bottom | left | right | front | back"},
+        },
+    },
+)
+
+
+def _skill_kb_safe_id(name: str) -> str:
+    """Normalize skill id: basename without .md, safe chars only."""
+    stem = Path(str(name or "")).stem.strip().lower()
+    out = []
+    for ch in stem:
+        if ch.isalnum() or ch in "-_":
+            out.append(ch)
+        elif ch in " .":
+            out.append("_")
+    return "".join(out).strip("_") or ""
+
+
+def _skill_kb_path(skill_id: str) -> Path | None:
+    """Resolve id → skills/kb/<id>.md; reject path traversal."""
+    sid = _skill_kb_safe_id(skill_id)
+    if not sid or sid in (".", ".."):
+        return None
+    path = (SKILLS_KB_DIR / f"{sid}.md").resolve()
+    try:
+        path.relative_to(SKILLS_KB_DIR.resolve())
+    except Exception:
+        return None
+    return path
+
+
+def _skill_body_stats(text: str) -> tuple:
+    lines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+    words = len(text.split()) if text else 0
+    return len(text or ""), lines, words
+
+
+def _skill_item_from_md(path: Path, *, include_body: bool) -> dict | None:
+    sid = _skill_kb_safe_id(path.stem)
+    if not sid:
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except Exception:
+        return None
+    title = sid.replace("_", " ").title()
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("#"):
+            title = s.lstrip("#").strip() or title
+            break
+    chars, lines, words = _skill_body_stats(text)
+    item = {
+        "id": sid,
+        "title": title,
+        "filename": f"{sid}.md",
+        "path": f"skills/kb/{sid}.md",
+        "chars": chars,
+        "lines": lines,
+        "words": words,
+        "kind": "knowledge_base",
+        "exists": True,
+    }
+    if include_body:
+        item["body"] = text
+    return item
+
+
+def _list_skills(*, include_body: bool = False) -> list:
+    """Scan skills/kb/*.md only — not hardcoded skill catalog, not primitives."""
+    by_id = {}
+    try:
+        if SKILLS_KB_DIR.is_dir():
+            for path in SKILLS_KB_DIR.glob("*.md"):
+                item = _skill_item_from_md(path, include_body=include_body)
+                if item:
+                    by_id[item["id"]] = item
+    except Exception:
+        pass
+    out = []
+    seen = set()
+    for sid in _SKILLS_PREFERRED_ORDER:
+        if sid in by_id:
+            out.append(by_id[sid])
+            seen.add(sid)
+    for sid in sorted(by_id.keys()):
+        if sid not in seen:
+            out.append(by_id[sid])
+    return out
+
+
+def _skill_detail(skill_id: str) -> dict | None:
+    sid = _skill_kb_safe_id(skill_id)
+    if not sid:
+        return None
+    path = _skill_kb_path(sid)
+    if path is None or not path.is_file():
+        return None
+    return _skill_item_from_md(path, include_body=True)
+
+
+def _skills_api_payload(skill_id: str = None) -> dict:
+    """JSON for /api/skills and /api/skills/{id} — KB files only."""
+    note = (
+        "Layout craft skills (joints · patterns · assembly). "
+        "Primitives live under /primitives. "
+        "Add domain skills — coming soon."
+    )
+    upload = {
+        "enabled": False,
+        "status": "coming_soon",
+        "message": "Upload domain skills — feature coming soon.",
+    }
+    if skill_id:
+        detail = _skill_detail(skill_id)
+        if not detail:
+            return {"ok": False, "error": f"unknown skill '{skill_id}'",
+                    "skills": [], "count": 0, "upload": upload, "note": note}
+        return {"ok": True, "skill": detail, "count": 1, "upload": upload, "note": note}
+    skills = _list_skills(include_body=False)
+    return {
+        "ok": True,
+        "skills": skills,
+        "count": len(skills),
+        "upload": upload,
+        "note": note,
+    }
+
+
+def _prim_param_rows(params) -> list:
+    rows = []
+    if not isinstance(params, dict):
+        return rows
+    for pk, pv in params.items():
+        if not isinstance(pv, dict):
+            pv = {"type": type(pv).__name__, "default": pv, "description": ""}
+        rows.append({
+            "name": pk,
+            "type": str(pv.get("type") or ""),
+            "default": "" if pv.get("default") is None else pv.get("default"),
+            "description": str(pv.get("description") or ""),
+        })
+    return rows
+
+
+def _prim_item_from_entry(name: str, entry: dict, *, section: str = "solids") -> dict:
+    desc = (entry.get("description") or "").strip() or "—"
+    if "." in desc:
+        desc = desc.split(".")[0].strip() + "."
+    ver = entry.get("verification") or []
+    if not isinstance(ver, list):
+        ver = []
+    tmpl = entry.get("template")
+    if tmpl is not None:
+        tmpl = str(tmpl)
+    return {
+        "name": name,
+        "description": desc,
+        "parameters": _prim_param_rows(entry.get("parameters") or {}),
+        "template": tmpl or "",
+        "verification": [str(v) for v in ver],
+        "section": section,
+        "kind": "primitive" if section != "modifiers" else "modifier",
+    }
+
+
+# Idiomatic sketches for modifiers (not in primitives.json)
+_MODIFIER_TEMPLATES = {
+    "fillet": 'result = result.edges(edges).fillet(radius)  # edges: all|vertical|top|bottom',
+    "chamfer": 'result = result.edges(edges).chamfer(distance)',
+    "shell": 'result = result.faces(face).shell(thickness)  # open face: top|bottom|…',
+}
+
+
+def _primitives_catalog() -> dict:
+    """Live library from schemas/primitives.json + host modifiers. Sections for UI."""
+    prim_path = ROOT / "schemas" / "primitives.json"
+    solids, contours = [], []
+    by_name = {}
+    err = None
+    try:
+        data = json.loads(prim_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("primitives.json is not an object")
+        for name in sorted(data.keys()):
+            entry = data[name]
+            if not isinstance(entry, dict):
+                continue
+            sec = "contours" if name in _PRIMITIVE_CONTOUR_KEYS else "solids"
+            item = _prim_item_from_entry(name, entry, section=sec)
+            by_name[name] = item
+            if sec == "contours":
+                contours.append(item)
+            else:
+                solids.append(item)
+    except Exception as e:
+        err = str(e)
+    modifiers = []
+    for m in _PRIMITIVE_MODIFIERS:
+        item = {
+            "name": m["name"],
+            "description": m["description"],
+            "parameters": _prim_param_rows(m.get("parameters") or {}),
+            "template": _MODIFIER_TEMPLATES.get(m["name"], ""),
+            "verification": [],
+            "section": "modifiers",
+            "kind": "modifier",
+        }
+        modifiers.append(item)
+        by_name[m["name"]] = item
+    sections = [
+        {"id": "solids", "title": "Solids", "items": solids},
+        {"id": "contours", "title": "Contours", "items": contours},
+        {"id": "modifiers", "title": "Modifiers", "items": modifiers},
+    ]
+    total = sum(len(s["items"]) for s in sections)
+    return {
+        "ok": err is None,
+        "error": err,
+        "source": "schemas/primitives.json",
+        "total": total,
+        "sections": sections,
+        "by_name": by_name,
+        "add": {
+            "enabled": False,
+            "status": "coming_soon",
+            "message": "Add primitives to this section — feature coming soon.",
+        },
+    }
+
+
+def _primitives_api_payload(name: str = None) -> dict:
+    cat = _primitives_catalog()
+    if name:
+        key = str(name).strip()
+        item = (cat.get("by_name") or {}).get(key)
+        if not item:
+            return {"ok": False, "error": f"unknown primitive '{key}'", "item": None,
+                    "add": cat.get("add")}
+        return {"ok": True, "item": item, "add": cat.get("add")}
+    # slim list payload (no by_name dump)
+    return {
+        "ok": cat.get("ok"),
+        "error": cat.get("error"),
+        "source": cat.get("source"),
+        "total": cat.get("total"),
+        "sections": cat.get("sections"),
+        "add": cat.get("add"),
+    }
+
+
+def _prim_detail_html(item: dict) -> str:
+    """Server-render one primitive detail pane."""
+    if not item:
+        return "<p class='note'>Select a primitive from the library.</p>"
+    name = html.escape(str(item.get("name") or ""))
+    desc = html.escape(str(item.get("description") or ""))
+    sec = html.escape(str(item.get("section") or ""))
+    kind = html.escape(str(item.get("kind") or "primitive"))
+    params = item.get("parameters") or []
+    if params:
+        rows = "".join(
+            f"<tr><td><code>{html.escape(str(p.get('name')))}</code></td>"
+            f"<td>{html.escape(str(p.get('type')))}</td>"
+            f"<td class='mono'>{html.escape(str(p.get('default')))}</td>"
+            f"<td>{html.escape(str(p.get('description')))}</td></tr>"
+            for p in params
+        )
+        param_html = (
+            f"<table class='prim-param-table prim-param-table-lg'>"
+            f"<tr><th>parameter</th><th>type</th><th>default</th><th>description</th></tr>"
+            f"{rows}</table>"
+        )
+    else:
+        param_html = "<p class='note'>No parameters.</p>"
+    tmpl = str(item.get("template") or "")
+    if tmpl:
+        tmpl_html = (
+            f"<div class='prim-code-head'><span>CadQuery template</span>"
+            f"<button type='button' class='btn prim-copy-btn' data-prim-copy='1'>Copy</button></div>"
+            f"<pre class='prim-code' id='prim-template-code'>{html.escape(tmpl)}</pre>"
+        )
+    else:
+        tmpl_html = "<p class='note'>No template on file for this entry.</p>"
+    ver = item.get("verification") or []
+    if ver:
+        chips = "".join(
+            f"<span class='prim-ver-chip'>{html.escape(str(v))}</span>" for v in ver
+        )
+        ver_html = f"<div class='prim-ver-row'>{chips}</div>"
+    else:
+        ver_html = (
+            "<p class='note'>No dedicated probes listed"
+            f"{' · modifier verb' if kind == 'modifier' else ''}.</p>"
+        )
+    return f"""
+<div class="prim-detail-inner" data-prim-name="{name}">
+  <div class="prim-detail-kicker mono">{sec} · {kind}</div>
+  <h1 class="prim-detail-title"><code>{name}</code></h1>
+  <p class="prim-detail-desc">{desc}</p>
+  <h2 class="prim-detail-h">Parameters</h2>
+  {param_html}
+  <h2 class="prim-detail-h">CadQuery</h2>
+  {tmpl_html}
+  <h2 class="prim-detail-h">Verification</h2>
+  {ver_html}
+</div>
+"""
+
+
+def _primitives_page(selected: str = None) -> bytes:
+    """Master–detail primitive library: rail list + full template/params/probes."""
+    cat = _primitives_catalog()
+    by_name = cat.get("by_name") or {}
+    sel = (selected or "").strip()
+    if not sel or sel not in by_name:
+        # prefer box, else first solid, else first anything
+        if "box" in by_name:
+            sel = "box"
+        else:
+            for sec in cat.get("sections") or []:
+                items = sec.get("items") or []
+                if items:
+                    sel = items[0].get("name") or ""
+                    break
+    rail_bits = []
+    for sec in cat.get("sections") or []:
+        sid = html.escape(sec.get("id") or "")
+        title = html.escape(sec.get("title") or sid)
+        items = sec.get("items") or []
+        n = len(items)
+        rows = []
+        for it in items:
+            nm = str(it.get("name") or "")
+            active = " is-active" if nm == sel else ""
+            rows.append(
+                f'<button type="button" class="prim-rail-item{active}" '
+                f'data-prim-name="{html.escape(nm)}" data-prim-section="{sid}">'
+                f'<code>{html.escape(nm)}</code></button>'
+            )
+        rail_bits.append(
+            f'<div class="prim-rail-sec" data-prim-section="{sid}">'
+            f'<div class="prim-rail-sec-h">'
+            f'<span>{title}</span>'
+            f'<span class="prim-rail-sec-meta">'
+            f'<span class="note">{n}</span> '
+            f'<button type="button" class="prim-add-btn" data-prim-add="{sid}" '
+            f'title="Add to {title}">+</button></span></div>'
+            f'<div class="prim-rail-list">{"".join(rows)}</div></div>'
+        )
+    detail = _prim_detail_html(by_name.get(sel) if sel else None)
+    total = int(cat.get("total") or 0)
+    err = cat.get("error")
+    err_html = f"<p class='err'>Library load issue: {html.escape(err)}</p>" if err else ""
+    body = f"""
+<div class="prim-lib" id="primitives-root" data-selected="{html.escape(sel or '')}">
+  <aside class="prim-rail">
+    <div class="prim-rail-head">
+      <div class="prim-rail-h">Primitives</div>
+      <div class="prim-rail-sub">{total} shapes · live library</div>
+      <input type="search" class="prim-search" id="prim-search"
+        placeholder="Search shapes…" autocomplete="off">
+    </div>
+    <div class="prim-rail-body" id="prim-rail-body">
+      {"".join(rail_bits)}
+    </div>
+    <p class="note prim-rail-foot">Source <code>schemas/primitives.json</code>
+      · Skills → <a href="/skills">layout craft</a></p>
+  </aside>
+  <section class="prim-viewer">
+    {err_html}
+    <div class="prim-detail" id="prim-detail">{detail}</div>
+  </section>
+</div>
+<div class="skills-modal" id="prim-add-modal" hidden>
+  <div class="skills-modal-backdrop" data-prim-modal-close="1"></div>
+  <div class="skills-modal-panel skills-modal-sm op-card" role="dialog" aria-modal="true">
+    <div class="skills-modal-head">
+      <h2>Add primitive</h2>
+      <button type="button" class="op-btn-ghost" data-prim-modal-close="1" aria-label="Close">✕</button>
+    </div>
+    <p><span class="skill-badge skill-badge-soon">Feature coming soon</span></p>
+    <p class="note" id="prim-add-msg">Extend this section of the primitive library.
+      New shapes will use the same host build path.</p>
+    <button type="button" class="btn" data-prim-modal-close="1">Got it</button>
+  </div>
+</div>
+"""
+    return _console_shell(
+        body, active="primitives", title="TrueSolids — Primitives", wide=True,
+    )
+
+
+def _simple_md_to_html(text: str) -> str:
+    """Minimal markdown → HTML for skill viewer (headings, lists, tables, code, bold)."""
+    import re as _re
+    if not text:
+        return "<p class='note'>Empty skill.</p>"
+    lines = text.replace("\r\n", "\n").split("\n")
+    html_parts = []
+    i = 0
+    in_code = False
+    code_buf = []
+    in_ul = False
+    in_table = False
+    table_rows = []
+
+    def flush_ul():
+        nonlocal in_ul
+        if in_ul:
+            html_parts.append("</ul>")
+            in_ul = False
+
+    def flush_table():
+        nonlocal in_table, table_rows
+        if not in_table:
+            return
+        html_parts.append('<div class="skill-md-tablewrap"><table class="skill-md-table">')
+        for ri, row in enumerate(table_rows):
+            tag = "th" if ri == 0 else "td"
+            # skip separator row |---|
+            if ri == 1 and all(_re.match(r"^:?-+:?$", c.strip()) for c in row if c.strip()):
+                continue
+            cells = "".join(f"<{tag}>{_inline_md(c.strip())}</{tag}>" for c in row)
+            html_parts.append(f"<tr>{cells}</tr>")
+        html_parts.append("</table></div>")
+        in_table = False
+        table_rows = []
+
+    def _inline_md(s: str) -> str:
+        s = html.escape(s)
+        s = _re.sub(r"`([^`]+)`", r"<code>\1</code>", s)
+        s = _re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
+        s = _re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", s)
+        return s
+
+    while i < len(lines):
+        line = lines[i]
+        if line.strip().startswith("```"):
+            flush_ul()
+            flush_table()
+            if not in_code:
+                in_code = True
+                code_buf = []
+            else:
+                block = html.escape("\n".join(code_buf))
+                html_parts.append(f"<pre class='skill-md-code'><code>{block}</code></pre>")
+                in_code = False
+                code_buf = []
+            i += 1
+            continue
+        if in_code:
+            code_buf.append(line)
+            i += 1
+            continue
+        if line.strip().startswith("|") and line.strip().endswith("|"):
+            flush_ul()
+            cells = [c for c in line.strip().strip("|").split("|")]
+            if not in_table:
+                in_table = True
+                table_rows = []
+            table_rows.append(cells)
+            i += 1
+            continue
+        else:
+            flush_table()
+        m = _re.match(r"^(#{1,3})\s+(.*)$", line)
+        if m:
+            flush_ul()
+            level = len(m.group(1))
+            html_parts.append(f"<h{level} class='skill-md-h'>{_inline_md(m.group(2))}</h{level}>")
+            i += 1
+            continue
+        if _re.match(r"^[-*]\s+", line.strip()):
+            if not in_ul:
+                html_parts.append("<ul class='skill-md-ul'>")
+                in_ul = True
+            item = _re.sub(r"^[-*]\s+", "", line.strip())
+            html_parts.append(f"<li>{_inline_md(item)}</li>")
+            i += 1
+            continue
+        flush_ul()
+        if not line.strip():
+            i += 1
+            continue
+        html_parts.append(f"<p class='skill-md-p'>{_inline_md(line.strip())}</p>")
+        i += 1
+    flush_ul()
+    flush_table()
+    if in_code and code_buf:
+        block = html.escape("\n".join(code_buf))
+        html_parts.append(f"<pre class='skill-md-code'><code>{block}</code></pre>")
+    return "\n".join(html_parts)
+
+
+def _skills_page(selected_id: str = None) -> bytes:
+    """DTCM-style knowledge base: file list + markdown viewer + add (coming soon)."""
+    skills = _list_skills(include_body=False)
+    n = len(skills)
+    sel = _skill_kb_safe_id(selected_id) if selected_id else ""
+    if not sel and skills:
+        sel = skills[0]["id"]
+    detail = _skill_detail(sel) if sel else None
+
+    list_items = []
+    for s in skills:
+        active = " is-active" if s["id"] == sel else ""
+        list_items.append(
+            f'<button type="button" class="skill-kb-item{active}" '
+            f'data-skill-id="{html.escape(s["id"])}" '
+            f'title="{html.escape(s.get("title") or s["id"])}">'
+            f'<span class="skill-kb-ico">&#128196;</span>'
+            f'<span class="skill-kb-name">{html.escape(s["id"])}</span>'
+            f'</button>'
+        )
+    list_html = "".join(list_items) if list_items else (
+        '<p class="note skill-kb-empty">No skills in knowledge base yet.</p>'
+    )
+
+    if detail:
+        body_html = _simple_md_to_html(detail.get("body") or "")
+        crumb = f'KB&nbsp;/&nbsp;{html.escape(detail.get("filename") or (sel + ".md"))}'
+        kind = detail.get("kind") or "knowledge_base"
+        src = "live catalog" if kind == "generated" else "Markdown"
+        foot = (
+            f'{int(detail.get("lines") or 0)} lines · '
+            f'{int(detail.get("words") or 0)} words · {src}'
+        )
+        if detail.get("n_primitives"):
+            foot = f'{int(detail["n_primitives"])} primitives · {foot}'
+    else:
+        body_html = "<p class='note'>Select a skill from the knowledge base.</p>"
+        crumb = "KB"
+        foot = ""
+
+    body = f"""
+<div class="skill-kb" id="skills-root" data-selected="{html.escape(sel or '')}">
+  <aside class="skill-kb-rail">
+    <div class="skill-kb-rail-head">
+      <div class="skill-kb-rail-title">
+        <span class="skill-kb-rail-ico">&#128214;</span>
+        <div>
+          <div class="skill-kb-rail-h">Skills</div>
+          <div class="skill-kb-rail-sub">{n} file{"s" if n != 1 else ""}</div>
+        </div>
+      </div>
+      <button type="button" class="skill-kb-add" id="skill-add-btn" title="Add skill"
+        aria-label="Add skill">+</button>
+    </div>
+    <div class="skill-kb-section">
+      <div class="skill-kb-section-lab">
+        <span>Knowledge Base</span>
+        <span class="skill-kb-section-n">{n}</span>
+      </div>
+      <div class="skill-kb-list" id="skill-kb-list" role="listbox" aria-label="Skills">
+        {list_html}
+      </div>
+    </div>
+    <p class="note skill-kb-footnote">Primitives → <a href="/primitives">Library</a> ·
+      + skill <span class="skill-badge skill-badge-soon">soon</span></p>
+  </aside>
+  <section class="skill-kb-viewer" id="skill-kb-viewer">
+    <header class="skill-kb-viewer-head">
+      <div class="skill-kb-crumb mono" id="skill-kb-crumb">{crumb}</div>
+    </header>
+    <div class="skill-kb-body" id="skill-kb-body">{body_html}</div>
+    <footer class="skill-kb-foot mono" id="skill-kb-foot">{html.escape(foot)}</footer>
+  </section>
+</div>
+
+<div class="skills-modal" id="skill-add-modal" hidden>
+  <div class="skills-modal-backdrop" data-skill-modal-close="1"></div>
+  <div class="skills-modal-panel skills-modal-sm op-card" role="dialog" aria-modal="true">
+    <div class="skills-modal-head">
+      <h2>Add skill</h2>
+      <button type="button" class="op-btn-ghost" data-skill-modal-close="1" aria-label="Close">✕</button>
+    </div>
+    <p><span class="skill-badge skill-badge-soon">Feature coming soon</span></p>
+    <p class="note">Upload your own domain skills into this knowledge base.
+      Host geometry checks stay unchanged.</p>
+    <button type="button" class="btn" data-skill-modal-close="1">Got it</button>
+  </div>
+</div>
+"""
+    return _console_shell(
+        body, active="skills", title="TrueSolids — Skills", wide=True,
+    )
+
+
 def _memory_page(object_key: str = None) -> bytes:
-    """Colorful structure-memory graph + learning KPIs (proves self-learning)."""
+    """Hierarchical structure memory: object types → cards → parts → primitives."""
     try:
         import structure_store as _ss
         summ = _ss.summary()
         learn = _ss.learning_report()
-        ok_filter = (object_key or "").strip() or ""
     except Exception as e:
-        return _page(f"<h1>Memory</h1><p class='err'>structure_store unavailable: "
-                     f"{html.escape(str(e))}</p>", wide=True, title="ForgeCAD — Memory")
+        return _console_shell(
+            f"<h1>Knowledge Graph</h1><p class='err'>structure_store unavailable: "
+            f"{html.escape(str(e))}</p>",
+            active="memory", title="TrueSolids — Knowledge Graph", wide=True)
+
+    hit = learn.get("hit_rate", 0)
+    try:
+        hit_pct = f"{round(float(hit) * 100)}%"
+    except Exception:
+        hit_pct = str(hit)
 
     kpis = f"""
-<div class="kpi-row" style="display:flex;flex-wrap:wrap;gap:12px;margin:12px 0 20px">
-  <div class="card" style="min-width:140px;padding:12px"><b>{summ.get('n_cards', 0)}</b><br><span class="note">structure cards</span></div>
-  <div class="card" style="min-width:140px;padding:12px"><b>{learn.get('hit_rate', 0)}</b><br><span class="note">seed hit rate</span></div>
-  <div class="card" style="min-width:140px;padding:12px"><b>{learn.get('avg_iters_seed') if learn.get('avg_iters_seed') is not None else '—'}</b>
-    <br><span class="note">avg BVR when seeded</span></div>
-  <div class="card" style="min-width:140px;padding:12px"><b>{learn.get('avg_iters_cold') if learn.get('avg_iters_cold') is not None else '—'}</b>
-    <br><span class="note">avg BVR cold</span></div>
-  <div class="card" style="min-width:140px;padding:12px"><b>{learn.get('avg_tokens_seed') if learn.get('avg_tokens_seed') is not None else '—'}</b>
-    <br><span class="note">avg tokens seeded</span></div>
-  <div class="card" style="min-width:140px;padding:12px"><b>{learn.get('avg_tokens_cold') if learn.get('avg_tokens_cold') is not None else '—'}</b>
-    <br><span class="note">avg tokens cold</span></div>
-  <div class="card" style="min-width:140px;padding:12px"><b>{summ.get('n_human_approved', 0)}</b><br><span class="note">human approved</span></div>
-  <div class="card" style="min-width:140px;padding:12px"><b>{summ.get('n_freeform', 0)}</b><br><span class="note">freeform cards</span></div>
+<div class="op-kpis op-kpis-sm">
+  <div class="op-kpi"><div class="op-kpi-v">{summ.get('n_cards', 0)}</div><div class="op-kpi-l">Structure cards</div></div>
+  <div class="op-kpi accent"><div class="op-kpi-v">{html.escape(hit_pct)}</div><div class="op-kpi-l">Seed hit rate</div></div>
+  <div class="op-kpi"><div class="op-kpi-v">{learn.get('avg_iters_seed') if learn.get('avg_iters_seed') is not None else '—'}</div>
+    <div class="op-kpi-l">Avg iter (seeded)</div></div>
+  <div class="op-kpi"><div class="op-kpi-v">{learn.get('avg_iters_cold') if learn.get('avg_iters_cold') is not None else '—'}</div>
+    <div class="op-kpi-l">Avg iter (cold)</div></div>
+  <div class="op-kpi ok"><div class="op-kpi-v">{summ.get('n_human_approved', 0)}</div><div class="op-kpi-l">Human-approved</div></div>
 </div>
-<p class="note">Getting smarter signal: <b>{"yes" if learn.get("getting_smarter_signal") else "building…"}</b>
- — extraction is a <b>structured plan walk</b> (parts + attach), not NLP regex.
- Freeform is in the graph; code is never seeded. Approve in Review promotes confidence.</p>
 """
-    filt = html.escape(ok_filter)
-    # Task 11: dropdown of recorded object_keys (from structure memory), excluding 'custom'.
-    _keys = sorted(k for k in (summ.get("by_object_key") or {}).keys()
-                   if k and str(k).lower() != "custom")
-    _opts = ['<option value="">All objects</option>']
-    for _k in _keys:
-        _sel = " selected" if _k == ok_filter else ""
-        _cnt = (summ.get("by_object_key") or {}).get(_k)
-        _opts.append(f'<option value="{html.escape(str(_k))}"{_sel}>'
-                     f'{html.escape(str(_k))} ({html.escape(str(_cnt))})</option>')
-    ok_options = "".join(_opts)
     body = f"""
-<h1>Structure Memory</h1>
+
 {kpis}
-<form method="get" action="/memory" style="margin-bottom:12px">
-  <label>Filter object
-    <select name="object_key" onchange="this.form.submit()">{ok_options}</select>
-  </label>
-  <button class="btn" type="submit">Filter</button>
-  <a class="btn secondary" href="/memory">Clear</a>
-</form>
-<div id="mem-controls" class="mem-controls">
-  <span class="mem-controls-lab">Show</span>
-  <label class="mem-chk"><input type="checkbox" id="f-design" checked> <span style="color:#3b82f6">●</span> Designs</label>
-  <label class="mem-chk"><input type="checkbox" id="f-role" checked> <span style="color:#a78bfa">●</span> Roles</label>
-  <label class="mem-chk"><input type="checkbox" id="f-approved"> <span style="color:#22c55e">●</span> Approved only</label>
-  <label class="mem-chk"><input type="checkbox" id="f-freeform"> <span style="color:#f97316">●</span> Freeform only</label>
-  <span class="mem-controls-sep"></span>
-  <label class="mem-chk"><input type="checkbox" id="f-mates" checked> <span style="color:#eab308">—</span> MATES</label>
-  <label class="mem-chk"><input type="checkbox" id="f-used" checked> <span style="color:#ec4899">- -</span> USED_FROM</label>
+<div class="struct-toolbar">
+  <button type="button" class="op-btn-ghost" id="struct-back">← Back</button>
+  <button type="button" class="op-btn-ghost" id="struct-all">All</button>
+  <nav class="struct-crumb" id="struct-crumb" aria-label="Breadcrumb"></nav>
+  <span class="spacer"></span>
+  <span class="note">Click a node to reveal the next layer</span>
 </div>
-<div id="mem-graph" style="height:560px;border:1px solid #334155;border-radius:12px;background:#0f172a"></div>
-<div id="mem-detail" class="card" style="margin-top:16px;padding:12px;min-height:80px">
-  <span class="note">Click a design node for details.</span>
+<div class="struct-layout">
+  <div class="struct-canvas op-card" id="struct-graph">
+    <p class="note op-loading">Loading knowledge graph…</p>
+  </div>
+  <aside class="struct-side op-card" id="struct-detail">
+    <span class="note">Select a node to inspect topology.</span>
+  </aside>
 </div>
-<script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
-<script>
-(async function() {{
-  const q = new URLSearchParams(location.search);
-  const ok = q.get('object_key') || '';
-  const url = '/api/structure/graph' + (ok ? ('?object_key=' + encodeURIComponent(ok)) : '');
-  let data;
-  try {{
-    data = await (await fetch(url)).json();
-  }} catch (e) {{
-    document.getElementById('mem-detail').innerHTML = '<p class="err">Failed to load graph</p>';
-    return;
-  }}
-  if (!data.ok) {{
-    document.getElementById('mem-detail').innerHTML = '<p class="err">' + (data.error||'error') + '</p>';
-    return;
-  }}
-  const allNodes = (data.nodes||[]).map(n => ({{
-    id: n.id, label: n.label, title: n.title, color: n.color, group: n.group,
-    font: {{ color: '#e2e8f0' }}, shape: n.group === 'design' ? 'box' : 'ellipse',
-    card_id: n.card_id, object_key: n.object_key, human_approved: n.human_approved,
-    contains_freeform: n.contains_freeform, confidence: n.confidence
-  }}));
-  const allEdges = (data.edges||[]).map((e,i) => ({{
-    id: i, from: e.from, to: e.to, label: e.label || '', dashes: !!e.dashes,
-    arrows: e.arrows || undefined, color: e.color || {{ color: '#94a3b8' }},
-    font: {{ color: '#94a3b8', size: 10 }}, kind: e.kind
-  }}));
-  const nodes = new vis.DataSet(allNodes);
-  const edges = new vis.DataSet(allEdges);
-  const net = new vis.Network(document.getElementById('mem-graph'), {{nodes, edges}}, {{
-    physics: {{ stabilization: true, barnesHut: {{ gravitationalConstant: -8000, springLength: 120 }} }},
-    interaction: {{ hover: true, tooltipDelay: 80 }},
-    edges: {{ smooth: {{ type: 'continuous' }} }},
-  }});
-  function chk(id) {{ const e = document.getElementById(id); return e ? e.checked : true; }}
-  function applyFilter() {{
-    const showDesign = chk('f-design'), showRole = chk('f-role');
-    const approvedOnly = chk('f-approved'), freeformOnly = chk('f-freeform');
-    const showMates = chk('f-mates'), showUsed = chk('f-used');
-    const vis_nodes = allNodes.filter(n => {{
-      if (n.group === 'design') {{
-        if (!showDesign) return false;
-        if (approvedOnly && !n.human_approved) return false;
-        if (freeformOnly && !n.contains_freeform) return false;
-        return true;
-      }}
-      return showRole;
-    }});
-    const ids = {{}}; vis_nodes.forEach(n => ids[n.id] = 1);
-    const vis_edges = allEdges.filter(e => {{
-      if (!ids[e.from] || !ids[e.to]) return false;
-      const k = (e.kind || e.label || '').toString().toUpperCase();
-      if (k.indexOf('USED') >= 0) return showUsed;
-      if (k.indexOf('MATE') >= 0) return showMates;
-      return true;
-    }});
-    nodes.clear(); nodes.add(vis_nodes);
-    edges.clear(); edges.add(vis_edges);
-  }}
-  ['f-design','f-role','f-approved','f-freeform','f-mates','f-used'].forEach(function(id){{
-    const el = document.getElementById(id);
-    if (el) el.addEventListener('change', applyFilter);
-  }});
-  applyFilter();
-  net.on('click', function(p) {{
-    const el = document.getElementById('mem-detail');
-    if (!p.nodes || !p.nodes.length) {{
-      el.innerHTML = '<span class="note">Click a design node for details.</span>';
-      return;
-    }}
-    const n = nodes.get(p.nodes[0]);
-    if (!n) return;
-    if (n.group === 'design') {{
-      const conn = net.getConnectedNodes(n.id).map(function(id){{ const m = nodes.get(id); return m ? m.label : id; }});
-      el.innerHTML = '<h3 style="margin:0 0 10px">' + (n.label||'') + '</h3>'
-        + '<div class="mem-fields">'
-        + '<div><span class="mem-k">object</span><b>' + (n.object_key||'—') + '</b></div>'
-        + '<div><span class="mem-k">card id</span><code>' + (n.card_id||'—') + '</code></div>'
-        + '<div><span class="mem-k">confidence</span><b>' + (n.confidence??'—') + '</b></div>'
-        + '<div><span class="mem-k">freeform</span>' + (n.contains_freeform ? 'yes' : 'no') + '</div>'
-        + '<div><span class="mem-k">human approved</span>' + (n.human_approved ? '<span class="ok">yes</span>' : 'no') + '</div>'
-        + '<div><span class="mem-k">connected roles</span>' + (conn.length ? conn.join(', ') : '—') + '</div>'
-        + '</div>'
-        + '<p class="note" style="margin-top:10px">Extraction is a structured GeometryPlan walk '
-        + '(parts + attach mates) — not NLP regex. Freeform code is never seeded; approving in '
-        + 'Review promotes confidence.</p>';
-    }} else {{
-      const users = net.getConnectedNodes(n.id).map(function(id){{ const m = nodes.get(id); return m ? m.label : id; }});
-      el.innerHTML = '<h3 style="margin:0 0 8px">Role: ' + (n.label||'') + '</h3>'
-        + '<p class="note">A shared part role reused across designs (seat, leg, hub, blade …).</p>'
-        + '<div class="mem-fields"><div><span class="mem-k">used in</span>' + (users.length ? users.join(', ') : '—') + '</div></div>';
-    }}
-  }});
-}})();
-</script>
-<p class="note" style="margin-top:16px">
-  CLI: <code>python -m structure_store learning-report</code> ·
-  <code>python -m structure_store tree Office</code> ·
-  <code>python -m structure_store seed "4-leg stool"</code>
-</p>
+<details class="op-footnote">
+  <summary>How the knowledge graph works</summary>
+  <p class="note">Host extracts structure cards from GeometryPlans (parts + attach mates) — not NLP.
+  Freeform code is never seeded. Approve in Review promotes confidence.</p>
+</details>
 """
-    return _console_shell(body, active="memory", title="ForgeCAD — Memory", wide=True)
+    return _console_shell(
+        body, active="memory", title="TrueSolids — Knowledge Graph", wide=True,
+        extra_js='<script defer src="/static/structure.js?v=3"></script>',
+    )
 
 
 def _load_showcase() -> list:
-    """Curated investor demos from ui/showcase.json (fail-open)."""
+    """Gallery cards: human-approved designs first, then curated ui/showcase.json.
+
+    Approved entries come from gallery_store (written on Review → Approve).
+    Operator-hidden curated ids (gallery_hidden.json) are filtered out.
+    Fail-open: missing files still list if STL exists; skip only if both render and stl missing
+    for curated items that required render.
+    """
+    out = []
+    seen = set()
+    hidden = set()
+    try:
+        import gallery_store as _gs
+        hidden = set(_gs.load_hidden_ids())
+    except Exception:
+        hidden = set()
+
+    def _add(item: dict, *, require_render: bool = False):
+        if not isinstance(item, dict):
+            return
+        iid = item.get("id") or item.get("run_key") or item.get("title")
+        if iid and str(iid) in hidden:
+            return
+        if iid and iid in seen:
+            return
+        ren = item.get("render") or ""
+        stl = item.get("stl") or ""
+        if require_render and ren and not (ROOT / ren).is_file():
+            # curated demos need their poster; skip broken
+            return
+        if ren and not (ROOT / ren).is_file():
+            item = dict(item)
+            item["render"] = ""
+        if stl and not (ROOT / stl).is_file():
+            item = dict(item)
+            item["stl"] = ""
+        # skip empty shells
+        if not (item.get("stl") or item.get("render") or item.get("step")):
+            return
+        if iid:
+            seen.add(iid)
+        out.append(item)
+
+    # 1) Human-approved product PASS
+    try:
+        import gallery_store as _gs
+        for item in _gs.load_user_gallery():
+            _add(item, require_render=False)
+    except Exception as e:
+        print(f"[ui] gallery_user load failed: {e}", flush=True)
+
+    # 2) Curated showcase
     try:
         if SHOWCASE_PATH.is_file():
             data = json.loads(SHOWCASE_PATH.read_text(encoding="utf-8"))
             if isinstance(data, list):
-                out = []
                 for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    ren = item.get("render") or ""
-                    if ren and not (ROOT / ren).is_file():
-                        continue
-                    out.append(item)
-                return out
+                    _add(item, require_render=True)
     except Exception as e:
         print(f"[ui] showcase load failed: {e}", flush=True)
-    return []
+    return out
 
 
 def _asset_url(rel: str) -> str:
@@ -1221,28 +1808,100 @@ def _img_url(rel: str) -> str:
     return "/render?path=" + urllib.parse.quote(str(rel or "").lstrip("/"))
 
 
+def _resolve_repo_file(path_str: str):
+    """Resolve an export/render path string to an absolute file Path under ROOT, or None.
+
+    Handles absolute paths, repo-relative paths (exports/...), and bare filenames under exports/.
+    Never invents a wrong folder-stripped path for URL building.
+    """
+    s = str(path_str or "").strip()
+    if not s:
+        return None
+    root = ROOT.resolve()
+    candidates = []
+    p = Path(s)
+    if p.is_absolute():
+        candidates.append(p)
+    else:
+        rel = s.lstrip("/")
+        candidates.append(root / rel)
+        candidates.append(Path.cwd() / rel)
+        # bare filename → only match under exports/ if unique-ish
+        if "/" not in rel and "\\" not in rel:
+            candidates.append(EXPORTS / rel)
+    for c in candidates:
+        try:
+            rp = c.resolve()
+        except Exception:
+            continue
+        if not rp.is_file():
+            continue
+        try:
+            rp.relative_to(root)
+        except ValueError:
+            continue
+        return rp
+    return None
+
+
+def _rel_under_root(path: Path) -> str:
+    """POSIX path relative to repo root for /asset and /download."""
+    try:
+        return str(path.resolve().relative_to(ROOT.resolve())).replace("\\", "/")
+    except Exception:
+        s = str(path).replace("\\", "/")
+        if "exports/" in s:
+            return s[s.index("exports/"):]
+        if "renders/" in s:
+            return s[s.index("renders/"):]
+        return Path(s).name
+
+
 def _nav(mode: str = "product") -> str:
     """Dual chrome: product (users/investors) vs lab (technical presentation)."""
     mode = "lab" if mode == "lab" else "product"
     brand_href = "/" if mode == "product" else "/lab"
     brand = ('<a class="nav-brand" href="' + brand_href + '">'
-             '<span class="nav-logo">FC</span>'
-             '<span class="nav-title">ForgeCAD'
+             '<span class="nav-logo">TS</span>'
+             '<span class="nav-title">TrueSolids'
              f'<span>{"engineering lab" if mode == "lab" else "text → verified CAD"}</span>'
              '</span></a>')
+    # Session-aware auth chrome (TLS set by do_GET/do_POST)
+    user = getattr(_TLS, "user", None) or {}
+    # Real login: auth flag from session, or OAuth/guest session with a concrete username
+    uname_raw = str(user.get("username") or "").strip()
+    logged_in = bool(user.get("auth")) or (
+        bool(uname_raw) and uname_raw not in ("default", "you", "anonymous")
+        and (user.get("id") is not None or "@" in uname_raw)
+    )
     auth_bit = ""
     if _auth_on():
-        auth_bit = ('<a class="btn" href="/login">Log in</a>'
-                    '<a class="btn" href="/logout">Log out</a>')
+        if logged_in:
+            auth_bit = '<a class="btn" href="/logout">Log out</a>'
+        else:
+            auth_bit = '<a class="btn" href="/login">Log in</a>'
 
     if mode == "product":
-        # Journey site: Logo · Log in only
+        # Journey landing: Logo · Log out if session, else Log in; Console when logged in
         brand = ('<a class="nav-brand" href="/">'
-                 '<span class="nav-logo">FC</span>'
-                 '<span class="nav-title">ForgeCAD</span></a>')
-        links = [
-            '<a class="btn btn-primary" href="/login">Log in</a>',
-        ]
+                 '<span class="nav-logo">TS</span>'
+                 '<span class="nav-title">TrueSolids</span></a>')
+        if logged_in:
+            uname = html.escape(uname_raw or "you")
+            links = [
+                f'<span class="note" style="margin-right:8px">Signed in as <b>{uname}</b></span>',
+                '<a class="btn" href="/home">Console</a>',
+                '<a class="btn btn-primary" href="/logout">Log out</a>',
+            ]
+        elif _auth_on():
+            links = [
+                '<a class="btn btn-primary" href="/login">Log in</a>',
+            ]
+        else:
+            # Auth off: console without fake login
+            links = [
+                '<a class="btn btn-primary" href="/home">Open console</a>',
+            ]
         return ('<div class="nav nav-product"><div class="nav-inner">' + brand
                 + '<span class="spacer"></span>'
                 + '<div class="nav-links">' + "".join(links) + '</div>'
@@ -1255,9 +1914,10 @@ def _nav(mode: str = "product") -> str:
         ("/board", "Live"),
         ("/review", "Review"),
         ("/runs", "History"),
-        ("/temporal", "Temporal"),
-        ("/benchmark", "Benchmark"),
-        ("/memory", "Memory"),
+        ("/temporal", "Durability"),
+        ("/memory", "Knowledge Graph"),
+        ("/primitives", "Primitives"),
+        ("/skills", "Skills"),
     ]
     links = [f'<a class="btn" href="{html.escape(h)}">{html.escape(lab)}</a>'
              for h, lab in primary]
@@ -1424,7 +2084,7 @@ def _view_file_modal_html() -> str:
 """
 
 
-def _page(body: str, *, wide: bool = False, full: bool = False, title: str = "ForgeCAD",
+def _page(body: str, *, wide: bool = False, full: bool = False, title: str = "TrueSolids",
           mode: str = "product", viewer: bool = False) -> bytes:
     if full:
         shell = "shell full"
@@ -1433,6 +2093,7 @@ def _page(body: str, *, wide: bool = False, full: bool = False, title: str = "Fo
     else:
         shell = "shell"
     body_cls = "app-body mode-lab" if mode == "lab" else "app-body"
+    # viewer.js before forgecad.js so Stage is defined when gallery/history mounts
     viewer_js = ('<script defer src="/static/viewer.js"></script>' + '<script defer src="/static/journey.js"></script>') if viewer else ""
     footer_lab = ('<a href="/board">Live</a> · <a href="/review">Review</a> · '
                   '<a href="/temporal">Temporal</a> · <a href="/">Product</a>')
@@ -1446,14 +2107,14 @@ def _page(body: str, *, wide: bool = False, full: bool = False, title: str = "Fo
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Syne:wght@500;600;700;800&family=Geist:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/forgecad.css">
-<script defer src="/static/forgecad.js"></script>
 {viewer_js}
+<script defer src="/static/forgecad.js"></script>
 </head>
 <body class="{body_cls}">
 {_nav(mode)}
 <main class="{shell}">{body}</main>
 <footer class="app-footer">
-  <span>ForgeCAD · RLM proposes · host grades · Geometry OK ≠ product PASS</span>
+  <span>TrueSolids · RLM proposes · host grades · Geometry OK ≠ product PASS</span>
   <span class="footer-links">
     {footer_lab if mode == "lab" else footer_prod}
   </span>
@@ -1462,16 +2123,21 @@ def _page(body: str, *, wide: bool = False, full: bool = False, title: str = "Fo
 </body></html>""").encode("utf-8")
 
 
-def _console_shell(body: str, *, active: str = "", title: str = "ForgeCAD",
-                   wide: bool = False, viewer: bool = False) -> bytes:
-    """Authenticated console chrome: persistent left sidebar (New design + live Runs list + nav
-    + Advanced) · top bar (search · Dashboard · user · Log out) · content. Consistent dark theme.
-    Reads the current user from the request-scoped thread-local (_TLS.user)."""
+def _console_shell(body: str, *, active: str = "", title: str = "TrueSolids",
+                   wide: bool = False, viewer: bool = False,
+                   extra_js: str = "") -> bytes:
+    """TrueSolids operator console: nav sidebar · search · active chip · content.
+    Design tokens aligned with landing (copper / teal / graphite)."""
     user = getattr(_TLS, "user", None) or {}
     uname = user.get("username") or "you"
     initial = (str(uname)[:1] or "u").upper()
+    # viewer.js before forgecad.js so ForgeCADStage exists on DOMContentLoaded
     viewer_js = '<script defer src="/static/viewer.js"></script>' if viewer else ""
-    build = os.environ.get("FORGECAD_BUILD") or "local"
+    build = os.environ.get("FORGECAD_BUILD") or os.environ.get("TRUESOLIDS_BUILD") or "local"
+    try:
+        cap = REGISTRY.max_concurrent() if REGISTRY else 4
+    except Exception:
+        cap = 4
 
     def nav_item(href, key, label, icon):
         cls = "cns-nav-item" + (" is-active" if active == key else "")
@@ -1480,20 +2146,20 @@ def _console_shell(body: str, *, active: str = "", title: str = "ForgeCAD",
 
     sidebar = (
         '<aside class="cns-side">'
-        '<a class="cns-brand" href="/"><span class="cns-logo">FC</span>'
-        '<span class="cns-brand-t">ForgeCAD</span></a>'
-        '<a class="cns-new" href="/studio"><span class="cns-new-plus">+</span> New design</a>'
-        '<div class="cns-runs-head"><span>Runs</span>'
-        '<span class="cns-runs-count" id="cns-runs-count"></span></div>'
-        '<div class="cns-runs" id="console-runs">'
-        '<p class="cns-runs-empty">Loading…</p></div>'
-        '<nav class="cns-nav">'
+        '<a class="cns-brand" href="/" title="Product home"><span class="cns-logo">TS</span>'
+        '<span class="cns-brand-txt"><span class="cns-brand-t">TrueSolids</span>'
+        '<span class="cns-brand-sub">operator console</span></span></a>'
+        '<nav class="cns-nav" aria-label="Primary">'
+        + nav_item("/home", "home", "Dashboard", "&#9638;")
+        + nav_item("/studio", "new", "Start", "&#10022;")
+        + nav_item("/board", "board", "Live board", "&#8776;")
         + nav_item("/review", "review", "Review", "&#10003;")
         + nav_item("/gallery", "gallery", "Gallery", "&#9635;")
-        + nav_item("/board", "board", "Live board", "&#8776;")
+        + nav_item("/memory", "memory", "Knowledge Graph", "&#9672;")
+        + nav_item("/primitives", "primitives", "Primitives", "&#9632;")
+        + nav_item("/skills", "skills", "Skills", "&#9881;")
+        + nav_item("/runs", "runs", "History", "&#128340;")
         + nav_item("/temporal", "temporal", "Durability", "&#9203;")
-        + nav_item("/benchmark", "benchmark", "Benchmark", "&#9636;")
-        + nav_item("/memory", "memory", "Memory", "&#9672;")
         + '</nav>'
         f'<div class="cns-side-foot"><span class="cns-dot"></span> host ready'
         f'<span class="cns-build">build {html.escape(build)}</span></div>'
@@ -1506,13 +2172,20 @@ def _console_shell(body: str, *, active: str = "", title: str = "ForgeCAD",
         '<kbd class="cns-kbd">&#8984;K</kbd>'
         '<div class="cns-search-menu" id="cns-search-menu" hidden></div></div>'
         '<span class="spacer"></span>'
-        f'<a class="cns-top-link{" is-active" if active == "home" else ""}" href="/home">Dashboard</a>'
+        f'<span class="cns-active-chip" id="cns-active-chip" data-cap="{cap}">'
+        f'<span class="cns-active-dot"></span> 0 / {cap} active</span>'
         f'<span class="cns-user"><span class="cns-avatar">{html.escape(initial)}</span>'
-        f'<span class="cns-uname">{html.escape(str(uname))}</span></span>'
+        f'<span class="cns-uname">Signed in as <b>{html.escape(str(uname))}</b></span></span>'
         '<a class="cns-logout" href="/logout">Log out</a>'
         '</header>'
     )
     main_cls = "cns-main wide" if wide else "cns-main"
+    # Live board: pin main to viewport so Activity scrolls inside its panel only
+    if active == "board":
+        main_cls += " board-main"
+    body_cls = "app-body cns-body"
+    if active == "board":
+        body_cls += " cns-body-board"
     return (f"""<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1521,11 +2194,12 @@ def _console_shell(body: str, *, active: str = "", title: str = "ForgeCAD",
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Syne:wght@500;600;700;800&family=Geist:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/static/forgecad.css">
+{viewer_js}
 <script defer src="/static/forgecad.js"></script>
 <script defer src="/static/console.js"></script>
-{viewer_js}
+{extra_js}
 </head>
-<body class="app-body cns-body">
+<body class="{body_cls}">
 <div class="cns-shell">
 {sidebar}
 <div class="cns-col">
@@ -1537,67 +2211,172 @@ def _console_shell(body: str, *, active: str = "", title: str = "ForgeCAD",
 </body></html>""").encode("utf-8")
 
 
+def _history_href_for_run_id(run_id: str) -> str:
+    """Same destination History rows use for a run id.
+
+    forgecad* / ui-forgecad* → result theater `/run?run=…`
+    else (trace-store / ui-*) → full history detail `/run_detail?run_id=…`
+    """
+    rid = (run_id or "").strip()
+    if not rid:
+        return ""
+    q = urllib.parse.quote(rid)
+    if rid.startswith("forgecad") or rid.startswith("ui-forgecad"):
+        return f"/run?run={q}"
+    return f"/run_detail?run_id={q}"
+
+
+def _gallery_item_run_id(it: dict) -> str:
+    """Best-effort run id for a gallery/showcase card (explicit keys or export folder)."""
+    if not isinstance(it, dict):
+        return ""
+    for k in ("run_key", "run_id", "workflow_id"):
+        v = str(it.get(k) or "").strip()
+        if v:
+            return v
+    for path_key in ("stl", "step", "cq", "handoff", "render"):
+        p = str(it.get(path_key) or "").replace("\\", "/")
+        if not p.startswith("exports/"):
+            continue
+        if "/demo/" in p or p.startswith("exports/demo/"):
+            continue
+        parts = [x for x in p.split("/") if x]
+        # exports/<folder>/file.ext
+        if len(parts) >= 2 and parts[0] == "exports" and parts[1]:
+            return parts[1]
+    return ""
+
+
+def _run_table_html(rows: list, *, include_when: bool = False) -> str:
+    """Shared Design · Verdict · Tokens · Cost · Duration [· When] table."""
+    import user_dashboard as ud
+    if not rows:
+        return '<p class="note">No runs yet — finish a design to see it here.</p>'
+    head = "<tr><th>Design</th><th>Verdict</th><th>Tokens</th><th>Cost</th><th>Duration</th>"
+    if include_when:
+        head += "<th>When</th>"
+    head += "</tr>"
+    body = ""
+    for r in rows:
+        raw_id = str(r.get("run_id") or "")
+        rid = html.escape(raw_id)
+        design = html.escape(str(r.get("design") or r.get("title") or r.get("prompt") or rid)[:56])
+        verdict = str(r.get("verdict") or r.get("final_verdict") or "—")
+        pill = ud.verdict_pill_class(verdict)
+        toks = r.get("tokens")
+        if toks is None:
+            toks = int(r.get("prompt_tokens") or 0) + int(r.get("completion_tokens") or 0)
+        href = _history_href_for_run_id(raw_id) or f"/run_detail?run_id={urllib.parse.quote(raw_id)}"
+        body += (
+            f'<tr><td><a href="{html.escape(href)}">{design}</a></td>'
+            f'<td><span class="op-pill {pill}">{html.escape(verdict)}</span></td>'
+            f'<td class="mono">{html.escape(ud.fmt_tokens(toks))}</td>'
+            f'<td class="mono">{html.escape(ud.fmt_cost(r.get("est_cost")))}</td>'
+            f'<td class="mono">{html.escape(ud.fmt_duration(r.get("duration_s")))}</td>'
+        )
+        if include_when:
+            body += f'<td class="note mono">{html.escape(ud.fmt_when(r.get("started_at")))}</td>'
+        body += "</tr>"
+    return f'<div class="tablewrap op-table"><table>{head}{body}</table></div>'
+
+
 def _dashboard_body(summary: dict) -> str:
-    """Rich operator dashboard: headline stats + active + recent, all linked to /run."""
+    """Operator dashboard: real KPIs, charts, active, top-3 recent (schema = History)."""
+    import user_dashboard as ud
     s = summary or {}
     n = int(s.get("n_runs") or 0)
     passed = int(s.get("geometry_pass") or 0)
     rate = f"{round(100 * passed / n)}%" if n else "—"
     pin = int(s.get("prompt_tokens") or 0)
     pout = int(s.get("completion_tokens") or 0)
-    pcached = int(s.get("cached_tokens") or 0)
+    total_tok = pin + pout
     cost = s.get("est_cost") or 0
-    uname = html.escape(str(s.get("username") or "you"))
+    avg_dur = s.get("avg_duration_s")
+    avg_tok = s.get("avg_tokens_per_run")
+    avg_cost = s.get("avg_cost_per_run")
+    series = s.get("series") or []
+    scope = s.get("scope") or "user"
+    scope_short = "Platform" if scope == "platform" else "Yours"
+    # Only show a scope note when falling back with empty user attribution (not a permanent essay)
+    scope_toolbar = ""
+    if scope == "platform" and n:
+        # silent: KPI sub already says Platform
+        scope_toolbar = ""
+    elif not n:
+        scope_toolbar = "No runs yet"
 
-    def card(v, label, accent=""):
-        return (f'<div class="dash-card {accent}"><div class="dash-v">{v}</div>'
-                f'<div class="dash-l">{label}</div></div>')
+    def kpi(v, label, sub="", accent=""):
+        sub_h = f'<div class="op-kpi-sub">{html.escape(sub)}</div>' if sub else ""
+        return (f'<div class="op-kpi {accent}" title="{html.escape(str(v))}">'
+                f'<div class="op-kpi-v">{html.escape(str(v))}</div>'
+                f'<div class="op-kpi-l">{html.escape(label)}</div>{sub_h}</div>')
 
     cards = "".join([
-        card(f"{n:,}", "Designs run"),
-        card(f"{passed:,}", "Builds passed", "ok"),
-        card(rate, "Pass rate"),
-        card(f"{pin:,}", "Tokens in"),
-        card(f"{pout:,}", "Tokens out"),
-        card(f"{pcached:,}", "Cached"),
-        card(f"${cost}", "Est. cost", "accent"),
+        kpi(f"{n:,}", "Designs run", scope_short),
+        kpi(f"{passed:,}", "Builds passed", f"{rate} pass", "ok"),
+        kpi(ud.fmt_tokens(total_tok), "Total tokens",
+            f"{ud.fmt_tokens(pin)} in · {ud.fmt_tokens(pout)} out"),
+        kpi(ud.fmt_cost(cost) if n else "$0", "Est. cost", accent="accent"),
+        kpi(ud.fmt_duration(avg_dur), "Avg time", "per run"),
     ])
-    active_rows = ""
-    for r in (s.get("active") or []):
-        rid = html.escape(str(r.get("run_id") or ""))
-        pin_ = int(r.get("prompt_tokens") or 0)
-        pout_ = int(r.get("completion_tokens") or 0)
-        pcac_ = int(r.get("cached_tokens") or 0)
-        pcost_ = r.get("est_cost") or 0
-        active_rows += (
-            f'<a class="dash-run dash-active-run" data-run-id="{rid}" href="/run?run={rid}">'
-            f'<span class="cns-run-dot run"></span>'
-            f'<span class="dash-run-t">{html.escape(str(r.get("prompt") or rid))}</span>'
-            f'<span class="dash-run-usage">'
-            f'<span data-k="tin">{pin_:,}</span> in · <span data-k="tout">{pout_:,}</span> out · '
-            f'<span data-k="cached">{pcac_:,}</span> cached · $<span data-k="cost">{pcost_}</span>'
-            f'</span>'
-            f'<span class="cns-run-badge run">{html.escape(str(r.get("status") or "running"))}</span></a>')
-    active_html = active_rows or ('<p class="note">No active runs. Start a '
-                                  '<a href="/studio">New design</a>.</p>')
-    rows = ""
-    for r in (s.get("recent") or [])[:20]:
-        rid = html.escape(str(r.get("run_id") or ""))
-        v = str(r.get("final_verdict") or "—")
-        vcls = "ok" if v.upper() == "PASS" else ("err" if v.upper() == "FAIL" else "")
-        rows += (f'<tr><td><a href="/run?run={rid}">'
-                 f'{html.escape(str(r.get("title") or r.get("prompt") or rid)[:52])}</a></td>'
-                 f'<td class="{vcls}">{html.escape(v)}</td>'
-                 f'<td>{html.escape(str(r.get("prompt_tokens") or 0))}/'
-                 f'{html.escape(str(r.get("completion_tokens") or 0))}</td>'
-                 f'<td>{html.escape(str(r.get("cached_tokens") or 0))}</td>'
-                 f'<td>${html.escape(str(r.get("est_cost") or 0))}</td>'
-                 f'<td class="note">{html.escape(str(r.get("started_at") or "")[:16].replace("T", " "))}</td></tr>')
-    recent_html = (f'<div class="tablewrap"><table><tr><th>design</th><th>verdict</th>'
-                   f'<th>tok in/out</th><th>cached</th><th>cost</th><th>when</th></tr>{rows}</table></div>') if rows \
-        else '<p class="note">No runs attributed yet — finish a run to see it here.</p>'
-    note = html.escape(s.get("cost_note") or "")
-    # Live usage for active runs + whole-page auto-refresh every 5s.
+
+    series_js = json.dumps(series, default=str)
+    charts = f"""
+<div class="op-charts" id="dash-charts">
+  <div class="op-chart-card">
+    <div class="op-chart-head">
+      <span class="op-chart-lab">Avg time / run</span>
+      <span class="op-chart-val" title="{html.escape(ud.fmt_duration(avg_dur))}">{html.escape(ud.fmt_duration(avg_dur))}</span>
+    </div>
+    <canvas id="chart-duration" class="op-chart-canvas" height="110" aria-label="Duration chart"></canvas>
+  </div>
+  <div class="op-chart-card">
+    <div class="op-chart-head">
+      <span class="op-chart-lab">Avg tokens / run</span>
+      <span class="op-chart-val">{html.escape(ud.fmt_tokens(avg_tok))}</span>
+    </div>
+    <canvas id="chart-tokens" class="op-chart-canvas" height="110" aria-label="Tokens chart"></canvas>
+  </div>
+  <div class="op-chart-card">
+    <div class="op-chart-head">
+      <span class="op-chart-lab">Avg cost / run</span>
+      <span class="op-chart-val">{html.escape(ud.fmt_cost(avg_cost))}</span>
+    </div>
+    <canvas id="chart-cost" class="op-chart-canvas" height="110" aria-label="Cost chart"></canvas>
+  </div>
+</div>
+<script type="application/json" id="dash-series-data">{series_js}</script>
+<script>window.__FORGECAD_DASH_SERIES__={series_js};window.__TRUESOLIDS_DASH_SERIES__={series_js};</script>
+<script defer src="/static/charts.js"></script>
+"""
+
+    active_n = len(s.get("active") or [])
+    if active_n:
+        active_rows = ""
+        for r in (s.get("active") or []):
+            rid = html.escape(str(r.get("run_id") or ""))
+            pin_ = int(r.get("prompt_tokens") or 0)
+            pout_ = int(r.get("completion_tokens") or 0)
+            pcost_ = r.get("est_cost") or 0
+            st = html.escape(str(r.get("status") or "running"))
+            active_rows += (
+                f'<tr class="dash-active-run" data-run-id="{rid}">'
+                f'<td>{html.escape(str(r.get("prompt") or rid)[:64])}</td>'
+                f'<td><span class="op-pill live">{st}</span></td>'
+                f'<td class="mono"><span data-k="tin">{pin_:,}</span> / '
+                f'<span data-k="tout">{pout_:,}</span></td>'
+                f'<td class="mono">$<span data-k="cost">{pcost_}</span></td></tr>')
+        active_html = (
+            '<div class="tablewrap op-table"><table>'
+            f'<tr><th>Prompt</th><th>Status</th><th>Tokens</th><th>Cost</th></tr>'
+            f'{active_rows}</table></div>')
+    else:
+        active_html = ('<p class="note">No active runs. '
+                       '<a href="/studio">Start a design</a>.</p>')
+
+    preview = s.get("preview_recent") or (s.get("recent") or [])[:3]
+    recent_html = _run_table_html(preview, include_when=False)
+
     refresh_js = """
 <script>
 (function(){
@@ -1611,63 +2390,149 @@ def _dashboard_body(summary: dict) -> str:
           function set(k,v){ var n=el.querySelector('[data-k="'+k+'"]'); if(n&&v!=null) n.textContent=v; }
           set('tin',(u.prompt_tokens||0).toLocaleString());
           set('tout',(u.completion_tokens||0).toLocaleString());
-          set('cached',(u.cached_tokens||0).toLocaleString());
           set('cost', u.est_cost!=null?u.est_cost:'0');
         }).catch(function(){});
     });
   }
   poll();
   setInterval(poll, 5000);
-  // refresh recent/stats every 5s by reloading the dashboard body (cheap, keeps it fully live)
-  setInterval(function(){
-    fetch('/api/me',{cache:'no-store'}).then(function(r){return r.json();}).then(function(){}).catch(function(){});
-  }, 5000);
 })();
 </script>"""
-    return (f'<div class="dash-head"><h1>Dashboard</h1>'
-            f'<span class="dash-user"><span class="cns-avatar">{uname[:1].upper()}</span>{uname}</span>'
-            f'<span class="spacer"></span>'
-            f'<a class="btn-primary" href="/studio" style="text-decoration:none">+ New design</a></div>'
-            f'<p class="note">Your designs, host verifications, token usage and estimated cost — '
-            f'everything links through to the run. Active usage updates live (5s).</p>'
-            + (f'<p class="note">{note}</p>' if note else '')
-            + f'<div class="dash-cards">{cards}</div>'
-            + f'<div class="section-card"><h2>Active now</h2>{active_html}</div>'
-            + f'<div class="section-card"><h2>Recent runs</h2>{recent_html}</div>'
-            + refresh_js)
+    toolbar_note = (
+        f'<p class="note op-toolbar-note">{html.escape(scope_toolbar)}</p>'
+        if scope_toolbar else '<span></span>'
+    )
+    return (
+        f'<div class="op-toolbar">'
+        f'{toolbar_note}'
+        f'<a class="op-cta" href="/studio">+ Start design</a></div>'
+        + f'<div class="op-kpis">{cards}</div>'
+        + charts
+        + f'<div class="op-card"><div class="op-card-h">'
+          f'<h2>Active now · {active_n}</h2>'
+          f'<a class="op-link" href="/board">Live board →</a></div>{active_html}</div>'
+        + f'<div class="op-card"><div class="op-card-h">'
+          f'<h2>Recent runs</h2>'
+          f'<a class="op-link" href="/runs">Full history →</a></div>'
+          f'{recent_html}</div>'
+        + refresh_js
+    )
 
 
 def _showcase_cards_html(items: list = None, *, limit: int = None) -> str:
-    import base64
+    """Gallery cards: interactive 3D + Solid/Wireframe/X-ray + downloads + remove control."""
     items = items if items is not None else _load_showcase()
     if limit:
         items = items[:limit]
     cards = []
     for it in items:
-        payload_obj = {
-            "id": it.get("id"),
-            "title": it.get("title"),
-            "blurb": it.get("blurb"),
-            "tags": it.get("tags") or [],
-            "render": it.get("render"),
-            "stl": it.get("stl"),
-            "step": it.get("step"),
-            "cq": it.get("cq"),
-            "handoff": it.get("handoff"),
-        }
-        b64 = base64.b64encode(
-            json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
-        ).decode("ascii")
         tags = it.get("tags") or []
-        tag_html = "".join(f'<span class="tag">{html.escape(t)}</span>' for t in tags)
-        ren = it.get("render") or ""
+        tag_html = "".join(
+            f'<span class="tag">{html.escape(str(t).upper())}</span>' for t in tags
+        )
+        stl = it.get("stl") or ""
+        step = it.get("step") or ""
+        cq = it.get("cq") or ""
+        handoff = it.get("handoff") or ""
+        stl_url = _asset_url(stl) if stl else ""
+        raw_title = it.get("title") or "Design"
+        title = html.escape(raw_title)
+        blurb = html.escape(it.get("blurb") or "")
+        gid = str(it.get("id") or it.get("run_key") or raw_title or "").strip()
+        gid_esc = html.escape(gid)
+        title_attr = html.escape(raw_title, quote=True)
+        src = str(it.get("source") or "")
+        removable = "1" if gid else "0"
+        # Same destination as History for this run
+        hist_run = _gallery_item_run_id(it)
+        hist_href = _history_href_for_run_id(hist_run) if hist_run else ""
+        hist_href_esc = html.escape(hist_href) if hist_href else ""
+
+        def _dl(label, path):
+            if not path:
+                return ""
+            return (
+                f'<a class="gallery-act" href="{html.escape(_dl_url(path))}" '
+                f'download>{html.escape(label)}</a>'
+            )
+
+        def _view(label, path, name):
+            if not path:
+                return ""
+            return (
+                f'<button type="button" class="gallery-act cns-view-file" '
+                f'data-file-url="{html.escape(_dl_url(path))}" '
+                f'data-file-name="{html.escape(name)}">{html.escape(label)}</button>'
+            )
+
+        open_run = ""
+        if hist_href:
+            open_run = (
+                f'<a class="gallery-act gallery-open-run" href="{hist_href_esc}">'
+                f'Open run →</a>'
+            )
+        actions = "".join([
+            _dl("STL", stl),
+            _dl("STEP", step),
+            _dl("CadQuery", cq),
+            _dl("Handoff JSON", handoff),
+            _view("View CadQuery", cq, f"{it.get('title') or 'design'}.cq.py"),
+            _view("View JSON", handoff, f"{it.get('title') or 'design'}.handoff.json"),
+            open_run,
+        ]) or '<span class="note">No exports</span>'
+
+        if stl_url:
+            viewer = f"""
+<div class="gallery-viewer">
+  <div class="gallery-toolbar" role="toolbar" aria-label="View mode">
+    <button type="button" class="gallery-mode active" data-mode="solid">Solid</button>
+    <button type="button" class="gallery-mode" data-mode="wireframe">Wireframe</button>
+    <button type="button" class="gallery-mode" data-mode="xray">X-ray</button>
+  </div>
+  <div class="gallery-stage stl-viewer-host" data-stl="{html.escape(stl_url)}"
+       data-title="{title}">
+    <div class="stl-viewer-loading">Loading 3D…</div>
+  </div>
+</div>"""
+        else:
+            viewer = (
+                '<div class="gallery-stage-empty note">No STL model available for this design.</div>'
+            )
+
+        remove_btn = ""
+        if removable == "1":
+            remove_btn = (
+                f'<button type="button" class="gallery-remove" '
+                f'data-gallery-id="{gid_esc}" data-gallery-title="{title_attr}" '
+                f'title="Remove from Gallery" aria-label="Remove {title} from Gallery">×</button>'
+            )
+        badge = ""
+        if src == "human_approve" or str(gid).startswith("approved-"):
+            badge = '<span class="gallery-src-badge">Approved</span> '
+
+        if hist_href:
+            title_html = (
+                f'{badge}<a class="gallery-card-link" href="{hist_href_esc}">'
+                f'{title}</a>'
+            )
+            data_hist = f' data-history-href="{hist_href_esc}" data-run-id="{html.escape(hist_run)}"'
+            body_cls = "sc-body sc-body-clickable"
+        else:
+            title_html = f"{badge}{title}"
+            data_hist = ""
+            body_cls = "sc-body"
+
         cards.append(
-            f'<button type="button" class="showcase-card" data-showcase-b64="{b64}" '
-            f'data-tags="{html.escape(",".join(tags))}">'
-            f'<img src="{html.escape(_img_url(ren))}" alt="{html.escape(it.get("title") or "")}" loading="lazy">'
-            f'<div class="sc-body"><h3>{html.escape(it.get("title") or "")}</h3>'
-            f'<p>{html.escape(it.get("blurb") or "")}</p>'
-            f'<div class="tag-row">{tag_html}</div></div></button>'
+            f'<article class="gallery-card" data-tags="{html.escape(",".join(tags))}" '
+            f'data-gallery-id="{gid_esc}"{data_hist}>'
+            f"{remove_btn}"
+            f"{viewer}"
+            f'<div class="{body_cls}">'
+            f"<h3>{title_html}</h3>"
+            f"<p>{blurb}</p>"
+            f'<div class="tag-row">{tag_html}</div>'
+            f'<div class="gallery-actions">{actions}</div>'
+            f"</div></article>"
         )
     return "".join(cards) if cards else '<p class="note">No showcase assets found.</p>'
 
@@ -1870,39 +2735,43 @@ def _home() -> bytes:
         '  </footer>\n'
         '</div>\n'
     )
-    return _page(body, full=True, title="ForgeCAD — Make it solid.",
+    return _page(body, full=True, title="TrueSolids — Make it solid.",
                  mode="product", viewer=True)
 
 def _studio_page() -> bytes:
-    """Get Started — calm create surface."""
+    """Start a design — operator create surface."""
     body = """
-<div class="studio-wrap studio-calm">
-  <h1 class="mkt-promise mkt-promise-sm">Describe it.</h1>
-  <p class="studio-lead">We’ll return host-verified CAD you can download.</p>
-  <div class="studio-card">
+
+<div class="studio-center">
+  <div class="op-card studio-card-op">
+    <div class="studio-card-label"><span class="op-pill violet">Prompt</span></div>
     <form method="POST" action="/clarify" enctype="multipart/form-data">
       <textarea id="studio-prompt" name="prompt" rows="5"
-        placeholder="e.g. centrifugal compressor impeller with seven blades"></textarea>
-      <div class="studio-examples">
-        <button type="button" data-example="design a centrifugal compressor impeller">Impeller</button>
-        <button type="button" data-example="design a mug with handle, 100mm tall">Mug</button>
-        <button type="button" data-example="design a mounting flange with lofted neck">Flange</button>
-        <button type="button" data-example="design a simple bicycle frame assembly">Bicycle</button>
+        placeholder="e.g. L-bracket 60×40 mm, 4mm thick, two M4 mounting holes 40mm apart"></textarea>
+      <div class="studio-examples op-chips">
+        <button type="button" data-example="L-bracket 60x40 mm, 4mm thick, two M4 mounting holes 40mm apart">L-bracket 60×40 mm…</button>
+        <button type="button" data-example="Circular flange OD 80mm, ID 30mm, 6 bolt holes M5 on 60mm PCD">Circular flange…</button>
+        <button type="button" data-example="VESA 75 monitor mount plate, 5mm aluminum">VESA 75 plate…</button>
+        <button type="button" data-example="Spur gear 24 teeth, module 1.5, 6mm bore, 8mm thick">Spur gear 24 teeth…</button>
       </div>
-      <div class="studio-row" style="margin-top:20px">
-        <div class="studio-field">
-          <label class="muted">Reference image (optional)</label>
+      <div class="studio-row studio-actions">
+        <label class="op-file">
+          <span>Attach reference image (optional)</span>
           <input type="file" name="image" accept="image/*">
-        </div>
-        <button type="submit" class="btn-primary" id="studio-design-btn">Design</button>
+        </label>
+        <button type="submit" class="op-cta" id="studio-design-btn">Continue →</button>
       </div>
     </form>
   </div>
 </div>
 <script>
 (function(){
-  var form = document.querySelector('.studio-card form');
+  var form = document.querySelector('.studio-card-op form');
   var btn = document.getElementById('studio-design-btn');
+  var ta = document.getElementById('studio-prompt');
+  document.querySelectorAll('[data-example]').forEach(function(b){
+    b.addEventListener('click', function(){ if(ta) ta.value = b.getAttribute('data-example') || ''; });
+  });
   if(form && btn){
     form.addEventListener('submit', function(){
       btn.disabled = true;
@@ -1913,7 +2782,7 @@ def _studio_page() -> bytes:
 })();
 </script>
 """
-    return _console_shell(body, active="new", title="ForgeCAD — New design")
+    return _console_shell(body, active="new", title="TrueSolids — Start")
 
 
 def _result_page(run_id: str = None) -> bytes:
@@ -1938,13 +2807,12 @@ def _result_page(run_id: str = None) -> bytes:
         <button type="button" data-mode="solid" class="active">Solid</button>
         <button type="button" data-mode="wireframe">Wireframe</button>
         <button type="button" data-mode="xray">X-ray</button>
+        <button type="button" data-axes="1" id="result-axes-btn" title="Show XYZ axes at part origin (after STL loads)">Axes</button>
       </div>
       <div id="result-stl" class="stl-viewer-host" data-mode="solid">
-        <div class="stl-viewer-loading">3D appears when STL is ready. Multi-view previews stream below.</div>
-        <div class="axis-gizmo" aria-hidden="true">
-          <span class="ax ax-x">X</span><span class="ax ax-y">Y</span><span class="ax ax-z">Z</span>
-        </div>
+        <div class="stl-viewer-loading">3D appears when STL is ready for <b>this</b> run. Multi-view previews stream below.</div>
       </div>
+      <div class="result-dim-chip mono" id="result-dim-chip" hidden title="Measured overall bounding box (mm)"></div>
       <img id="result-preview-img" alt="Latest preview" class="result-preview-img" style="display:none">
       <div class="preview-strip" id="result-strip" data-gallery></div>
     </div>
@@ -1953,13 +2821,20 @@ def _result_page(run_id: str = None) -> bytes:
         <h2>Status</h2>
         <div id="result-badge" class="product-badge warn"><span class="pb-dot"></span> Starting…</div>
         <p class="note" id="result-phase">Connecting to run…</p>
+        <div class="result-layers" id="result-layers" hidden>
+          <div class="result-layer-row"><span class="rl-k">Geometry</span><span class="rl-v" id="rl-geom">—</span></div>
+          <div class="result-layer-row"><span class="rl-k">Form</span><span class="rl-v" id="rl-form">—</span></div>
+          <div class="result-layer-row"><span class="rl-k">Product</span><span class="rl-v" id="rl-product">Pending human Approve</span></div>
+        </div>
+        <ul class="result-reasons note" id="result-reasons" hidden></ul>
         <div class="download-row" id="result-downloads"></div>
-        <p style="margin-top:18px">
+        <p style="margin-top:18px;display:flex;flex-wrap:wrap;gap:8px">
           <a class="btn" id="result-eng-link" href="/run_detail?run_id={html.escape(rid)}">Full trace &amp; agent steps →</a>
+          <a class="btn secondary" id="result-board-link" href="/board?run={html.escape(rid)}">Live board →</a>
           <a class="btn" href="/review">Review queue</a>
         </p>
-        <p class="note" style="margin-top:12px">Geometry OK means host verify PASS + token.
-        Product PASS still needs human Approve.</p>
+        <p class="note" style="margin-top:12px"><b>Geometry OK</b> = host verify PASS + token.
+        <b>Product PASS</b> always needs human Approve — form/proportions are not auto-released.</p>
       </div>
       <div class="card param-card" id="param-card">
         <div class="param-head">
@@ -1990,18 +2865,7 @@ def _result_page(run_id: str = None) -> bytes:
 """
     body += r"""
 <style>
-/* result viewer layout: padding + image ratio + axis gizmo (Task 6) */
 .result-main .stl-viewer-host{position:relative}
-.axis-gizmo{position:absolute;right:14px;bottom:14px;width:54px;height:54px;pointer-events:none;
-  opacity:.85;z-index:5}
-.axis-gizmo .ax{position:absolute;font:700 11px 'JetBrains Mono',monospace;left:50%;top:50%}
-.axis-gizmo .ax::before{content:'';position:absolute;left:-2px;top:50%;height:2px;transform-origin:left center}
-.axis-gizmo .ax-x{color:#f85149;transform:translate(0,-6px)}
-.axis-gizmo .ax-x::before{width:22px;background:#f85149;transform:rotate(0deg)}
-.axis-gizmo .ax-y{color:#3fb950;transform:translate(-16px,10px)}
-.axis-gizmo .ax-y::before{width:22px;background:#3fb950;transform:rotate(-120deg)}
-.axis-gizmo .ax-z{color:#4f8bff;transform:translate(-2px,-20px)}
-.axis-gizmo .ax-z::before{width:22px;background:#4f8bff;transform:rotate(-90deg)}
 .result-preview-img{display:block;width:100%;max-height:340px;aspect-ratio:4/3;object-fit:contain;
   background:#0a0d12;border-radius:10px;margin-top:16px}
 .result-main .preview-strip{margin-top:18px;padding-top:16px;border-top:1px solid #21262d}
@@ -2010,6 +2874,7 @@ def _result_page(run_id: str = None) -> bytes:
 .param-head{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;
   border-bottom:1px solid #21262d;letter-spacing:.06em}
 .param-title{font-size:12px;color:#8b949e;font-weight:600}
+.param-plan-title{font-size:11px;color:#6e7681;padding:0 16px 8px;font-family:'JetBrains Mono',monospace}
 .param-verdict{font-size:12px;font-weight:700}
 .param-verdict.ok{color:#3fb950}.param-verdict.fail{color:#f85149}.param-verdict.busy{color:#d29922}
 .param-states{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;
@@ -2035,7 +2900,22 @@ def _result_page(run_id: str = None) -> bytes:
 (function(){
   var root = document.getElementById('result-root');
   if(!root) return;
-  var runId = root.getAttribute('data-run-id') || '';
+  // URL is source of truth — never load another run's plan
+  function resolveRunId(){
+    try {
+      var q = new URLSearchParams(location.search).get('run');
+      if(q && q.trim()) return q.trim();
+    } catch(e){}
+    return (root.getAttribute('data-run-id') || '').trim();
+  }
+  var runId = resolveRunId();
+  root.setAttribute('data-run-id', runId);
+  // Pin links to this run only
+  var eng = document.getElementById('result-eng-link');
+  if(eng && runId) eng.href = '/run_detail?run_id=' + encodeURIComponent(runId);
+  var boardL = document.getElementById('result-board-link');
+  if(boardL && runId) boardL.href = '/board?run=' + encodeURIComponent(runId);
+
   var rowsEl = document.getElementById('param-rows');
   var countEl = document.getElementById('param-count');
   var verdictEl = document.getElementById('param-verdict');
@@ -2043,21 +2923,50 @@ def _result_page(run_id: str = None) -> bytes:
   var dlEl = document.getElementById('param-downloads');
   var exportNote = document.getElementById('param-export-note');
   var previewImg = document.getElementById('result-preview-img');
-  var original = {};   // id -> original value
+  var original = {};
   var params = [];
   var timer = null;
+  var loadedForRun = '';
+  var planTitle = '';
 
-  function setVerdict(txt, cls){ verdictEl.textContent = txt; verdictEl.className = 'param-verdict ' + (cls||''); }
+  function setVerdict(txt, cls){ if(verdictEl){ verdictEl.textContent = txt; verdictEl.className = 'param-verdict ' + (cls||''); } }
   function fmt(v, isInt){ return isInt ? String(Math.round(v)) : String(Math.round(v*1000)/1000); }
 
   function currentOverrides(){
     return params.map(function(p){
       var inp = document.getElementById('num_'+p.id);
-      return {seq_id: p.seq_id, field: p.field, value: parseFloat(inp.value)};
+      return {seq_id: p.seq_id, field: p.field, value: parseFloat(inp && inp.value)};
     });
   }
 
+  function setDimChip(bb){
+    var chip = document.getElementById('result-dim-chip');
+    if(!chip || !bb) return;
+    var L = bb.length != null ? bb.length : bb.y;
+    var W = bb.width != null ? bb.width : bb.x;
+    var H = bb.height != null ? bb.height : bb.z;
+    if(L == null || W == null || H == null) return;
+    function f(n){ return (Math.round(Number(n)*1000)/1000); }
+    chip.textContent = f(W) + ' × ' + f(L) + ' × ' + f(H) + ' mm';
+    chip.hidden = false;
+  }
+  function remountStl(url){
+    var host = document.getElementById('result-stl');
+    if(!host || !url || !window.ForgeCADViewer) return;
+    host.dataset.loaded = url;
+    var mode = host.dataset.mode || 'solid';
+    var axesBtn = document.getElementById('result-axes-btn');
+    var axesOn = axesBtn && axesBtn.classList.contains('active');
+    // Axes only with mesh — never paint an empty origin gizmo
+    window.ForgeCADViewer.mount(host, {
+      url: url + (url.indexOf('?')>=0?'&':'?') + '_t=' + Date.now(),
+      mode: mode,
+      axes: !!axesOn
+    });
+  }
   async function rebuild(save){
+    if(!runId){ setVerdict('no run','fail'); return; }
+    if(!params.length){ setVerdict('no plan','fail'); stateNote.textContent='No plan for this run — cannot rebuild.'; return; }
     setVerdict('rebuilding…','busy');
     try{
       var r = await fetch(save ? '/api/save_variant' : '/api/rebuild', {
@@ -2065,17 +2974,20 @@ def _result_page(run_id: str = None) -> bytes:
         body: JSON.stringify({run_id: runId, params: currentOverrides()})
       });
       var res = await r.json();
+      if(res.run_id && res.run_id !== runId){ setVerdict('stale','fail'); return; }
       if(res.verdict === 'PASS'){
         setVerdict(save ? 'saved ✓' : 'Geometry OK', 'ok');
         if(res.render_url && previewImg){ previewImg.src = res.render_url + '&_t=' + Date.now();
           previewImg.style.display = 'block'; }
+        if(res.stl_url) remountStl(res.stl_url);
+        if(res.measured_bbox) setDimChip(res.measured_bbox);
         if(res.downloads && res.downloads.length){
           dlEl.innerHTML = res.downloads.map(function(d){
             return '<a class="btn" href="'+d.url+'">'+d.name.split('.').pop().toUpperCase()+'</a>';}).join(' ');
           exportNote.textContent = res.downloads.length + ' file(s) ready';
         }
         stateNote.textContent = save ? 'Saved as a new variant (original preserved).'
-                                     : 'Rebuilt + verified. Download or Save.';
+                                     : 'Rebuilt + verified for this run. Download or Save.';
       } else {
         setVerdict('Geometry FAIL', 'fail');
         stateNote.textContent = 'FAIL: ' + ((res.failing_checks||[]).join(', ') || res.error || 'verify failed') + ' — export blocked.';
@@ -2084,9 +2996,23 @@ def _result_page(run_id: str = None) -> bytes:
   }
   function scheduleRebuild(){ clearTimeout(timer); timer = setTimeout(function(){ rebuild(false); }, 450); }
 
+  function showEmpty(msg){
+    params = [];
+    original = {};
+    countEl.textContent = '(0)';
+    rowsEl.innerHTML = '<p class="note">'+msg+'</p>';
+    var pt = document.getElementById('param-plan-title');
+    if(pt) pt.textContent = '';
+  }
+
   function renderRows(){
     countEl.textContent = '('+params.length+')';
-    if(!params.length){ rowsEl.innerHTML = '<p class="note">No adjustable numeric parameters for this design.</p>'; return; }
+    var pt = document.getElementById('param-plan-title');
+    if(pt) pt.textContent = planTitle ? ('Plan: ' + planTitle) : '';
+    if(!params.length){
+      showEmpty('Parameters available after Geometry OK for <b>this</b> design.');
+      return;
+    }
     rowsEl.innerHTML = params.map(function(p){
       original[p.id] = p.value;
       return '<div class="param-row" data-id="'+p.id+'">'
@@ -2099,12 +3025,14 @@ def _result_page(run_id: str = None) -> bytes:
     }).join('');
     params.forEach(function(p){
       var rng = document.getElementById('rng_'+p.id), num = document.getElementById('num_'+p.id);
+      if(!rng||!num) return;
       rng.addEventListener('input', function(){ num.value = fmt(parseFloat(rng.value),p.is_int); scheduleRebuild(); });
       num.addEventListener('change', function(){ rng.value = num.value; scheduleRebuild(); });
     });
     rowsEl.querySelectorAll('button[data-step]').forEach(function(b){
       b.addEventListener('click', function(){
         var p = params.find(function(x){ return x.id === b.getAttribute('data-id'); });
+        if(!p) return;
         var num = document.getElementById('num_'+p.id), rng = document.getElementById('rng_'+p.id);
         var nv = parseFloat(num.value) + (b.getAttribute('data-step')==='up'? p.step : -p.step);
         nv = Math.max(p.min, Math.min(p.max, nv));
@@ -2113,29 +3041,63 @@ def _result_page(run_id: str = None) -> bytes:
     });
   }
 
-  async function load(){
+  async function loadParams(force){
+    runId = resolveRunId();
+    if(!runId){
+      showEmpty('No run id in URL — open a design from Live board or History.');
+      return;
+    }
+    if(!force && loadedForRun === runId && params.length) return;
     try{
-      var r = await fetch('/api/params?run='+encodeURIComponent(runId));
+      var r = await fetch('/api/params?run='+encodeURIComponent(runId), {cache:'no-store'});
       var data = await r.json();
+      // Reject cross-run / stale responses
+      if(data.run_id && data.run_id !== runId){
+        showEmpty('Ignored params for a different run.');
+        return;
+      }
+      if(!data.plan_ready || !(data.params||[]).length){
+        loadedForRun = runId;
+        planTitle = '';
+        showEmpty(data.message || 'Parameters available after Geometry OK for this design.');
+        return;
+      }
       params = data.params || [];
+      planTitle = data.title || '';
+      loadedForRun = runId;
+      if(data.measured_bbox) setDimChip(data.measured_bbox);
       renderRows();
-    }catch(e){ rowsEl.innerHTML = '<p class="err">Failed to load parameters: '+e+'</p>'; }
+      stateNote.textContent = 'Adjust a slider to rebuild <b>this</b> design on the host.';
+    }catch(e){ showEmpty('Failed to load parameters: '+e); }
   }
+
+  // Expose for forgecad.js pollResult when status becomes done
+  window.__forgecadReloadParams = function(){ loadParams(true); };
+
   var saveBtn = document.getElementById('param-save');
   if(saveBtn) saveBtn.addEventListener('click', function(){ rebuild(true); });
   var resetBtn = document.getElementById('param-reset');
   if(resetBtn) resetBtn.addEventListener('click', function(){
+    if(!params.length) return;
     params.forEach(function(p){
       var num = document.getElementById('num_'+p.id), rng = document.getElementById('rng_'+p.id);
       if(num){ num.value = fmt(original[p.id],p.is_int); } if(rng){ rng.value = original[p.id]; }
     });
     stateNote.textContent = 'Reset to original values.'; rebuild(false);
   });
-  load();
+  // Insert plan title line under param head
+  var head = document.querySelector('.param-head');
+  if(head && !document.getElementById('param-plan-title')){
+    var div = document.createElement('div');
+    div.id = 'param-plan-title';
+    div.className = 'param-plan-title';
+    head.parentNode.insertBefore(div, head.nextSibling);
+  }
+  loadParams(true);
 })();
 </script>
 """
-    return _console_shell(body, active="runs", title="ForgeCAD — Run", wide=True, viewer=True)
+    return _console_shell(body, active="runs", title="TrueSolids — Run", wide=True, viewer=True)
 
 
 def _lab_home() -> bytes:
@@ -2170,7 +3132,7 @@ def _lab_home() -> bytes:
   </a>
 </div>
 """
-    return _page(body, wide=True, title="ForgeCAD — Lab", mode="lab")
+    return _page(body, wide=True, title="TrueSolids — Lab", mode="lab")
 
 
 def _clarify_page(prompt: str, image_path: str, questions: list) -> bytes:
@@ -2220,18 +3182,26 @@ def _clarify_page(prompt: str, image_path: str, questions: list) -> bytes:
   </form>
   </div>
 </div>
-""", active="new", title="ForgeCAD — Clarify")
+""", active="new", title="TrueSolids — Clarify")
 
 
-def _final_panel(result):
-    """Final plan JSON + extracted CadQuery code + downloads + final render."""
+def _final_panel(result, run_id: str = None):
+    """Final plan JSON + extracted CadQuery code + downloads for THIS run only.
+
+    Never uses plan_store 'latest' — that leaked VESA params/plan into other runs' panels.
+    """
     parts = []
-    plan = None
-    if plan_store is not None:
-        try:
-            plan = plan_store.load_plan("latest")
-        except Exception:
-            plan = None
+    rid = (run_id or "").strip()
+    if not rid and isinstance(result, dict):
+        rid = str(result.get("run_id") or result.get("workflow_id") or "").strip()
+    plan = _load_run_plan(rid) if rid else None
+    if not isinstance(plan, dict) and isinstance(result, dict):
+        # result may embed the plan from orchestrator finalize
+        for key in ("plan", "plan_json", "geometry_plan"):
+            cand = result.get(key)
+            if isinstance(cand, dict) and cand.get("primitives_sequence"):
+                plan = cand
+                break
     if isinstance(plan, dict):
         parts.append("<h2>Final plan</h2><pre>" + html.escape(json.dumps(plan, indent=2)[:12000]) + "</pre>")
         code = "\n\n# ---- next custom step ----\n".join(
@@ -2243,27 +3213,34 @@ def _final_panel(result):
         else:
             parts.append("<p class='note'>No custom CadQuery code — built entirely from certified "
                          "primitives / contour builders.</p>")
-        # downloads
-        title = plan.get("title")
-        if title:
-            safe = _safe_label(title)
-            links = []
-            for stem in (f"output_{safe}", f"besteffort_{safe}"):
-                for ext in (".stl", ".step"):
-                    hits = sorted(EXPORTS.rglob(f"{stem}{ext}"), key=lambda q: q.stat().st_mtime, reverse=True)
-                    if hits:
-                        fp = hits[0]
-                        try:
-                            rel = fp.relative_to(ROOT)
-                        except ValueError:
-                            try:
-                                rel = Path("exports") / fp.relative_to(EXPORTS)
-                            except ValueError:
-                                rel = Path("exports") / fp.name
-                        rel_quote = urllib.parse.quote(str(rel))
-                        links.append(f'<a href="/download?path={rel_quote}">{stem}{ext}</a>')
+        # downloads: prefer exports/<this-run>/ only
+        links = []
+        folders = []
+        if rid:
+            for a in _resolve_trace_run_ids(rid):
+                d = EXPORTS / a
+                if d.is_dir():
+                    folders.append(d)
+        for d in folders:
+            for fp in sorted(d.iterdir(), key=lambda q: q.stat().st_mtime, reverse=True):
+                if fp.is_file() and fp.suffix.lower() in (".stl", ".step", ".stp"):
+                    try:
+                        rel = fp.relative_to(ROOT)
+                    except ValueError:
+                        rel = Path("exports") / fp.name
+                    rel_quote = urllib.parse.quote(str(rel))
+                    links.append(f'<a href="/download?path={rel_quote}">{html.escape(fp.name)}</a>')
+                    if len(links) >= 6:
+                        break
             if links:
-                parts.append("<h2>Download</h2><p>" + " &nbsp; ".join(links) + "</p>")
+                break
+        if links:
+            parts.append("<h2>Download</h2><p>" + " &nbsp; ".join(links) + "</p>")
+    elif rid:
+        parts.append(
+            "<p class='note'>Plan not stored for this run yet "
+            "(still designing, or pipeline_state not written).</p>"
+        )
     return "\n".join(parts)
 
 
@@ -2751,14 +3728,14 @@ def _status_payload(run_id: str = None) -> dict:
             f"Title: {html.escape(str(r.get('title')))}</p>"
             f"<p class='note'>Product <b>PASS</b> only after human Approve on the Review tab.</p>")
         try:
-            final_html += _final_panel(r)
+            final_html += _final_panel(r, run_id=rid)
         except Exception as e:
             final_html += f"<p class='note'>(final panel unavailable: {html.escape(str(e))})</p>"
         final_html += "</div>"
     elif st.get("status") == "failed":
         final_html = f"<div class='section-card'><p class='err'>FAILED: {html.escape(str(st.get('error')))}</p>"
         try:
-            final_html += _final_panel(None)
+            final_html += _final_panel(None, run_id=rid)
         except Exception:
             pass
         final_html += "</div>"
@@ -2897,6 +3874,15 @@ def _status_payload(run_id: str = None) -> dict:
         except Exception:
             pass
 
+    pkg_live = None
+    try:
+        if review_store and rk:
+            pkg_live = review_store.load(rk)
+    except Exception:
+        pkg_live = None
+    if not isinstance(pkg_live, dict):
+        pkg_live = {}
+
     return {
         "status": live_status,
         "prompt": st.get("prompt"),
@@ -2934,7 +3920,15 @@ def _status_payload(run_id: str = None) -> dict:
             "STL/STEP under exports/<run_id>/ after Geometry PASS or salvage. "
             "Quiet ≠ crashed — Temporal may still be running."
         ),
+        "geometry_status": pkg_live.get("geometry_status"),
+        "trust_tier": pkg_live.get("trust_tier"),
+        "form_status": pkg_live.get("fidelity_status"),
+        "fidelity_status": pkg_live.get("fidelity_status"),
+        "human_status": pkg_live.get("human_status"),
+        "review_reasons": pkg_live.get("review_reasons") or [],
+        "measured_bbox": _load_measured_bbox(rid) if rid else None,
     }
+
 
 
 def _product_badge_html(pkg) -> str:
@@ -3031,98 +4025,332 @@ document.querySelectorAll('.tab-btn').forEach(function(btn){{
 }});
 </script>
 """
-    return _console_shell(body, active="runs", title="ForgeCAD — Run", wide=True, viewer=True)
+    return _console_shell(body, active="runs", title="TrueSolids — Run", wide=True, viewer=True)
 
 
-def _review_page(run_key: str = None, msg: str = "") -> bytes:
-    """Human gate: STL + render + report → Approve = product PASS."""
+def _review_page(run_key: str = None, msg: str = "", *, show_all: bool = False) -> bytes:
+    """Human gate: final image + plan + code + JSON → Approve / Reject.
+
+    Default queue is **pending only**. Approve/Reject leave the queue (status kept on disk).
+    `show_all=True` (or ?show=all) lists decided packages for audit.
+    """
     note = f"<div class='banner t'>{html.escape(msg)}</div>" if msg else ""
-    items = []
     if review_store is None:
-        return _page("<h1>Review</h1><p class='err'>review_store unavailable</p>")
+        return _console_shell("<p class='err'>review_store unavailable</p>",
+                             active="review", title="TrueSolids — Review")
     if run_key:
         pkg = review_store.load(run_key)
-        packages = [pkg] if pkg else []
+        if not pkg:
+            packages = []
+        else:
+            hs = (pkg.get("human_status") or "pending").lower()
+            if hs in ("approved", "rejected") and not show_all:
+                # Decided packages leave the queue — don't keep them on screen after Approve
+                lab = review_store.product_label(pkg)
+                gallery_link = ' Open <a href="/gallery">Gallery →</a>' if hs == "approved" else ""
+                body = (
+                    note
+                    + f"<div class='banner t'>{html.escape(lab.get('label') or hs)} — "
+                    f"this item left the review queue.{gallery_link}</div>"
+                    f"<p class='note'><a class='btn' href='/review'>← Back to pending queue</a> "
+                    f"<a class='btn secondary' href='/review?show=all'>Show decided</a></p>"
+                )
+                return _console_shell(body, active="review", title="TrueSolids — Review", wide=True)
+            packages = [pkg]
+    elif show_all:
+        packages = review_store.list_all(40)
     else:
-        packages = review_store.list_all(30)
+        packages = review_store.list_pending(40)
+    # Toolbar: pending vs decided
+    n_pend = 0
+    try:
+        n_pend = len(review_store.list_pending(200))
+    except Exception:
+        n_pend = len(packages) if not show_all else 0
+    mode_bar = (
+        f'<div class="op-toolbar review-queue-bar">'
+        f'<p class="note op-toolbar-note">'
+        f'{"All packages (audit)" if show_all else f"{n_pend} waiting for review"}'
+        f'</p>'
+        f'<span style="display:flex;gap:8px;flex-wrap:wrap">'
+        + (
+            '<a class="op-link" href="/review">← Pending only</a>'
+            if show_all else
+            '<a class="op-link" href="/review?show=all">Show decided</a>'
+        )
+        + '<a class="op-link" href="/gallery">Gallery →</a>'
+        + '</span></div>'
+    )
     if not packages:
-        body = (f"{note}<h1>Human review</h1>"
-                "<p class='note'>No review packages yet. Finish a run — Geometry OK artifacts "
-                "land here for Approve/Reject. Product PASS only after Approve.</p>"
-                "<p><a href='/'>New run</a></p>")
-        return _console_shell(body, active="review", title="ForgeCAD — Review")
+        empty_msg = (
+            "No items waiting for review. Finish a design (or open Show decided)."
+            if not show_all else
+            "No review packages on disk."
+        )
+        body = (
+            note + mode_bar
+            + f'<div class="op-card"><p class="note">{empty_msg}</p>'
+            f'<a class="op-cta" href="/studio">+ Start design</a></div>'
+        )
+        return _console_shell(body, active="review", title="TrueSolids — Review", wide=True)
 
     cards = []
-    for pkg in packages:
+    for i, pkg in enumerate(packages):
         if not pkg:
             continue
         lab = review_store.product_label(pkg)
         rk = pkg.get("run_key") or ""
-        reasons = "".join(f"<li>{html.escape(str(x))}</li>" for x in (pkg.get("review_reasons") or [])[:10])
-        arts = []
-        for ep in (pkg.get("export_paths") or []):
-            p = Path(ep)
-            if not p.exists():
-                continue
-            try:
-                rel = urllib.parse.quote(str(p.relative_to(ROOT)))
-            except Exception:
-                rel = urllib.parse.quote(str(Path("exports") / p.name))
-            arts.append(f'<a href="/download?path={rel}">{html.escape(p.name)}</a>')
-        rpaths = [Path(x) for x in (pkg.get("render_paths") or []) if Path(x).exists()]
-        rend = _imgs_html(rpaths, limit=8)
+        rk_q = urllib.parse.quote(str(rk))
+        prompt = str(pkg.get("prompt") or "")
         hs = pkg.get("human_status") or "pending"
-        form = ""
+        geom_ok = str(pkg.get("geometry_status") or "").upper() in ("PASS", "OK", "GEOMETRY_OK")
+        level = lab.get("level")
+        bcls = {"pass": "on", "fail": "off", "review": "warn"}.get(level, "off")
+
+        # Resolve trace run once (title, plan, CQ)
+        tr = None
+        try:
+            tr = _get_run_by_any_id(rk)
+        except Exception:
+            tr = None
+
+        plan = pkg.get("plan") or pkg.get("plan_json")
+        if not isinstance(plan, dict) and tr:
+            plan = tr.get("plan_json") if isinstance(tr.get("plan_json"), dict) else None
+
+        # Human title over raw run_key slug
+        title = str(
+            pkg.get("title")
+            or (plan.get("title") if isinstance(plan, dict) else None)
+            or (tr.get("title") if tr else None)
+            or rk
+        )
+        show_key = bool(rk and title != rk)
+
+        # Hero: prefer final multi-view / besteffort over intermediate solid-* shots
+        hero = ""
+        rpaths = [Path(x) for x in (pkg.get("render_paths") or []) if Path(x).exists()]
+        if rpaths:
+            def _hero_rank(p: Path):
+                n = p.name.lower()
+                if n.startswith("besteffort_") or n.startswith("output_"):
+                    return (0, -p.stat().st_mtime)
+                if "multi" in n or "sheet" in n:
+                    return (1, -p.stat().st_mtime)
+                if n.startswith("solid-"):
+                    return (3, -p.stat().st_mtime)
+                return (2, -p.stat().st_mtime)
+            fp = sorted(rpaths, key=_hero_rank)[0]
+            try:
+                rel = _render_url(fp)
+            except Exception:
+                rel = urllib.parse.quote(str(fp.name))
+            hero = (
+                f'<div class="review-hero">'
+                f'<img src="/render?path={rel}" alt="{html.escape(title)}" loading="lazy">'
+                f"</div>"
+            )
+        else:
+            hero = '<div class="review-hero review-hero-empty note">No final render</div>'
+
+        # Compact facts for right column (no duplicate failure essay)
+        plan_bits = []
+        if isinstance(plan, dict):
+            if plan.get("title"):
+                plan_bits.append(
+                    f"<div><span class='mem-k'>title</span><b>{html.escape(str(plan.get('title')))}</b></div>")
+            if plan.get("assembly_kind"):
+                plan_bits.append(
+                    f"<div><span class='mem-k'>kind</span><b>{html.escape(str(plan.get('assembly_kind')))}</b></div>")
+            dims = plan.get("overall_dimensions") or {}
+            if dims:
+                plan_bits.append(
+                    f"<div><span class='mem-k'>bbox</span><b>"
+                    f"{html.escape(str(dims.get('width') or '—'))} × "
+                    f"{html.escape(str(dims.get('length') or '—'))} × "
+                    f"{html.escape(str(dims.get('height') or '—'))} mm</b></div>")
+            seq = plan.get("primitives_sequence") or []
+            if seq:
+                types = []
+                for s in seq[:12]:
+                    if isinstance(s, dict) and s.get("primitive_type"):
+                        types.append(str(s.get("primitive_type")))
+                if types:
+                    plan_bits.append(
+                        f"<div><span class='mem-k'>primitives</span>"
+                        f"<b class='mono'>{html.escape(', '.join(types[:10]))}</b></div>")
+        plan_bits.append(
+            f"<div><span class='mem-k'>geometry</span><b>{html.escape(str(pkg.get('geometry_status') or '—'))}</b></div>")
+        plan_bits.append(
+            f"<div><span class='mem-k'>trust</span><b>{html.escape(str(pkg.get('trust_tier') or '—'))}</b></div>")
+
+        # Host & RLM feedback under image (deduped: error + checks, not triple reasons)
+        fb_bits = []
+        detail = (lab.get("detail") or "").strip()
+        err = pkg.get("error")
+        if err and str(err).strip():
+            if detail and detail not in str(err):
+                fb_bits.append(f'<p class="review-fb-summary">{html.escape(detail)}</p>')
+            fb_bits.append(
+                f'<div class="review-fb-block"><span class="mem-k">RLM / pipeline</span>'
+                f'<pre class="review-fb-err">{html.escape(str(err)[:4000])}</pre></div>')
+        elif detail:
+            fb_bits.append(f'<p class="review-fb-summary">{html.escape(detail)}</p>')
+        fb_bits.append(
+            f'<div class="review-fb-meta">'
+            f'<span class="mem-k">geometry</span><b>{html.escape(str(pkg.get("geometry_status") or "—"))}</b> '
+            f'<span class="mem-k">verdict</span><b>{html.escape(str(pkg.get("verdict") or "—"))}</b> '
+            f'<span class="mem-k">trust</span><b>{html.escape(str(pkg.get("trust_tier") or "—"))}</b>'
+            f'</div>')
+        fid = pkg.get("fidelity_status")
+        if fid or pkg.get("fidelity_notes") or pkg.get("fidelity_missing"):
+            miss = pkg.get("fidelity_missing") or []
+            miss_s = ", ".join(str(x) for x in miss[:12]) if miss else ""
+            fb_bits.append(
+                f'<div class="review-fb-block"><span class="mem-k">form critic</span>'
+                f'<b>{html.escape(str(fid or "—"))}</b>'
+                + (f'<pre class="review-fb-err">{html.escape(str(pkg.get("fidelity_notes"))[:2000])}</pre>'
+                   if pkg.get("fidelity_notes") else "")
+                + (f'<p class="note">missing: {html.escape(miss_s)}</p>' if miss_s else "")
+                + "</div>")
+        for c in (pkg.get("geometry_checks") or []):
+            if isinstance(c, dict) and not c.get("passed"):
+                fb_bits.append(
+                    f'<div class="review-fb-check fail">'
+                    f'<b>{html.escape(str(c.get("name") or "check"))}</b> '
+                    f'<span class="note">{html.escape(str(c.get("detail") or "")[:300])}</span></div>')
+        # Only list reasons when no pipeline error (avoid triple-stating Geometry: FAIL)
+        reasons = pkg.get("review_reasons") or []
+        if reasons and not (err and str(err).strip()):
+            fb_bits.append(
+                "<ul class='review-fb-reasons'>"
+                + "".join(f"<li>{html.escape(str(x))}</li>" for x in reasons[:8])
+                + "</ul>")
+        show_fb = bool(err) or bool(reasons) or hs == "pending" or not geom_ok
+        feedback_html = (
+            f'<div class="review-feedback">'
+            f'<div class="review-feedback-h">Host &amp; RLM feedback</div>'
+            + ("".join(fb_bits) if fb_bits else
+               '<p class="note">No structured feedback stored for this package.</p>')
+            + "</div>"
+        ) if show_fb else ""
+
+        # Geometry plan dropdown (full final plan JSON)
+        if isinstance(plan, dict):
+            plan_body = html.escape(json.dumps(plan, indent=2, default=str)[:50000])
+            plan_panel = (
+                f'<details class="review-panel">'
+                f'<summary>Geometry plan</summary>'
+                f'<pre class="review-pre">{plan_body}</pre>'
+                f'</details>'
+            )
+        else:
+            plan_panel = (
+                f'<details class="review-panel">'
+                f'<summary>Geometry plan</summary>'
+                f'<pre class="review-pre note">No plan stored for this run.</pre>'
+                f'</details>'
+            )
+
+        cq_text = ""
+        if tr and (tr.get("cadquery_code") or "").strip():
+            cq_text = str(tr.get("cadquery_code"))[:40000]
+        # Open CQ when geometry OK (human release); keep closed when failure feedback is the focus
+        cq_open = " open" if geom_ok and hs == "pending" else ""
+        if cq_text:
+            code_panel = (
+                f'<details class="review-panel"{cq_open}>'
+                f'<summary>CadQuery</summary>'
+                f'<pre class="review-pre">{html.escape(cq_text)}</pre>'
+                f'</details>'
+            )
+        else:
+            code_panel = (
+                f'<details class="review-panel"{cq_open}>'
+                f'<summary>CadQuery</summary>'
+                f'<pre class="review-pre" data-load-url="/cqscript?run_id={rk_q}">loading…</pre>'
+                f'</details>'
+            )
+        json_panel = (
+            f'<details class="review-panel">'
+            f'<summary>Handoff JSON</summary>'
+            f'<pre class="review-pre" data-load-url="/handoff?run_id={rk_q}">loading…</pre>'
+            f'</details>'
+        )
+
         if hs == "pending":
+            g_cls = "ok" if geom_ok else "fail"
+            chips = (
+                f'<span class="op-pill {g_cls}">{"Geometry OK" if geom_ok else "Geometry FAIL"}</span> '
+                f'<span class="op-pill warn">Needs review</span>'
+            )
             form = f"""
-<form method="POST" action="/review" class="card review-actions" style="margin-top:12px">
+<form method="POST" action="/review" class="review-actions">
   <input type="hidden" name="run_key" value="{html.escape(rk)}">
-  <label>Notes<input type="text" name="notes" placeholder="optional"></label>
+  <label class="review-notes"><span>Notes</span>
+    <input type="text" name="notes" placeholder="optional"></label>
   <div class="review-btn-row">
-    <button type="submit" name="decision" value="approve" class="btn-approve">Approve → product PASS</button>
+    <button type="submit" name="decision" value="approve" class="btn-approve">Approve</button>
     <button type="submit" name="decision" value="reject" class="btn-reject">Reject</button>
   </div>
 </form>"""
-        level = lab.get("level")
-        bcls = {"pass": "on", "fail": "off", "review": "warn"}.get(level, "off")
-        rk_q = urllib.parse.quote(str(rk))
-        view_files = (
-            f'<p class="file-view-row" style="margin-top:8px">'
-            f'<button type="button" class="btn cns-view-file" data-file-url="/cqscript?run_id={rk_q}" '
-            f'data-file-name="{html.escape(str(pkg.get("title") or rk))}.cq.py">View CadQuery (.py)</button> '
-            f'<button type="button" class="btn cns-view-file" data-file-url="/handoff?run_id={rk_q}" '
-            f'data-file-name="{html.escape(str(pkg.get("title") or rk))}.handoff.json">View handoff (.json)</button></p>'
+        else:
+            p_cls = "ok" if bcls == "on" else ("fail" if bcls == "off" else "warn")
+            chips = f'<span class="op-pill {p_cls}">{html.escape(lab.get("label") or hs)}</span>'
+            form = ""
+
+        key_line = (
+            f'<p class="note mono review-runkey">{html.escape(rk)}</p>' if show_key else ""
         )
         cards.append(
-            f"<div class='section-card' style='margin-bottom:16px'>"
-            f"<h2>{html.escape(str(pkg.get('title') or rk))}</h2>"
-            f"<p class='note'><b>Prompt:</b> {html.escape(str(pkg.get('prompt') or ''))}</p>"
-            f"<p><span class='badge {bcls}'>{html.escape(lab.get('label') or '')}</span> "
-            f"<span class='note'>{html.escape(lab.get('detail') or '')}</span></p>"
-            f"<p><b>Geometry:</b> {html.escape(str(pkg.get('geometry_status')))} · "
-            f"<b>Human:</b> {html.escape(hs)} · <b>Trust:</b> {html.escape(str(pkg.get('trust_tier')))}</p>"
-            f"<ul>{reasons}</ul>"
-            f"<p><b>Downloads:</b> {' · '.join(arts) or '—'}</p>{view_files}"
-            f"<div class='review-render'>{rend}</div>{form}</div>"
+            f'<article class="op-card review-card" style="--i:{i}">'
+            f'<div class="review-card-head">'
+            f'<div><h2 class="review-title">{html.escape(title)}</h2>'
+            f'<p class="note review-prompt">{html.escape(prompt[:160])}</p>'
+            f'{key_line}</div>'
+            f'<div class="review-chips">{chips}</div></div>'
+            f'<div class="review-decision">'
+            f'<div class="review-visual-col">'
+            f'{hero}'
+            f'{feedback_html}'
+            f'</div>'
+            f'<div class="review-decision-side">'
+            f'<div class="review-plan mem-fields">{"".join(plan_bits)}</div>'
+            f'{plan_panel}{code_panel}{json_panel}{form}'
+            f'</div></div></article>'
         )
-    body = (f"{note}<h1>Human review queue</h1>"
-            "<p class='note'>Platform PASS = Geometry OK + human Approve after inspecting "
-            "STL and multi-view renders. Fidelity is non-blocking for geometry tokens but "
-            "blocks auto-certified product PASS.</p>"
-            + "".join(cards)
-            + """
-<style>
-.review-render .imgs img{max-height:300px;aspect-ratio:4/3;object-fit:contain;background:#0a0d12;border-radius:10px}
-.review-actions .review-btn-row{display:flex;gap:12px;margin-top:12px;flex-wrap:wrap}
-.review-actions .btn-approve,.review-actions .btn-reject{
-  flex:1;min-width:160px;padding:11px 18px;border-radius:10px;font-weight:700;font-size:14px;
-  cursor:pointer;border:1px solid transparent;text-align:center}
-.review-actions .btn-approve{background:#e3b341;color:#1a1205;border-color:#f0c14b}
-.review-actions .btn-approve:hover{background:#f0c14b}
-.review-actions .btn-reject{background:#da3633;color:#fff;border-color:#f85149}
-.review-actions .btn-reject:hover{background:#f85149}
-</style>""")
-    return _console_shell(body, active="review", title="ForgeCAD — Review", wide=True)
+
+    body = note + mode_bar + "".join(cards) + """
+<script>
+(function(){
+  function looksLikeHtml(t){
+    var s = (t||'').trim().slice(0, 80).toLowerCase();
+    return s.indexOf('<!doctype') === 0 || s.indexOf('<html') === 0 || s.indexOf('<!doctype html') === 0;
+  }
+  function loadPre(pre){
+    var url = pre.getAttribute('data-load-url');
+    if(!url || pre.getAttribute('data-loaded')) return;
+    pre.setAttribute('data-loaded','1');
+    fetch(url,{credentials:'same-origin'}).then(function(r){
+      return r.text().then(function(t){ return {ok:r.ok, t:t}; });
+    }).then(function(res){
+      var t = res.t || '';
+      if(looksLikeHtml(t) || !res.ok){
+        pre.textContent = res.ok ? '(script unavailable)' : (t.slice(0, 500) || '(unavailable)');
+        return;
+      }
+      pre.textContent = t.slice(0, 40000) || '(empty)';
+    }).catch(function(){ pre.textContent = '(unavailable)'; });
+  }
+  document.querySelectorAll('pre.review-pre[data-load-url]').forEach(function(pre){
+    var det = pre.closest('details');
+    if(det && det.open) loadPre(pre);
+    if(det) det.addEventListener('toggle', function(){ if(det.open) loadPre(pre); });
+  });
+})();
+</script>
+"""
+    return _console_shell(body, active="review", title="TrueSolids — Review", wide=True)
 
 
 def _benchmark_page() -> bytes:
@@ -3210,20 +4438,64 @@ def _benchmark_page() -> bytes:
         table = "<p class='note'>No scorecard yet. Run the suite (see commands below).</p>"
         detail = ""
 
+    # Honest overall score from real capability rates (0–100), not invented domains
+    overall = None
+    domain_bars = ""
+    if cap:
+        rates = []
+        for k in ("geometry_ok_rate", "single_solid_ok_rate", "assembly_ok_rate", "token_rate"):
+            if cap.get(k) is not None:
+                try:
+                    rates.append(float(cap[k]))
+                except Exception:
+                    pass
+        if rates:
+            overall = int(round(100 * sum(rates) / len(rates)))
+        domains = [
+            ("Geometry OK (token+STL)", cap.get("geometry_ok_rate")),
+            ("Single solid OK", cap.get("single_solid_ok_rate")),
+            ("Assembly OK", cap.get("assembly_ok_rate")),
+            ("Token rate", cap.get("token_rate")),
+        ]
+        for name, rate in domains:
+            if rate is None:
+                continue
+            try:
+                pct = int(round(100 * float(rate)))
+            except Exception:
+                continue
+            domain_bars += (
+                f'<div class="op-meter"><div class="op-meter-lab"><span>{html.escape(name)}</span>'
+                f'<span class="mono">{pct}</span></div>'
+                f'<div class="op-meter-track"><div class="op-meter-fill" style="--w:{pct}%"></div></div></div>'
+            )
+    overall_html = ""
+    if overall is not None:
+        overall_html = (
+            f'<div class="op-card bench-hero"><div class="bench-score">{overall}</div>'
+            f'<div><h2 style="margin:0">Overall capability</h2>'
+            f'<p class="note">Weighted mean of delivered host-token rates '
+            f'(n={html.escape(str(cap.get("n_handoffs")))} handoffs).</p>'
+            f'<div class="op-meter-track tall"><div class="op-meter-fill" style="--w:{overall}%"></div></div>'
+            f'</div></div>'
+            f'<div class="op-card"><h2>Capability domains</h2>{domain_bars or "<p class=note>No domain rates</p>"}</div>'
+        )
+
     body = f"""
-<h1>Benchmark &amp; capability</h1>
-<p class="note"><b>RLM</b> (fast-rlm) proposes plans; host builds/verifies/tokens. Product PASS needs
-human Approve. Capability (exports) and MVP latency gates are shown separately so we do not
-under-sell multi-part delivery.</p>
-<div class="section-card">
+<div class="op-page-head"><div>
+  <h1>Benchmark</h1>
+  <p class="op-lead">Capability scorecard from delivered host-tokened exports and MVP gates.</p>
+</div></div>
+{overall_html}
+<div class="op-card">
   {cap_html or "<p class='note'>No capability report yet — run <code>python scripts/run_benchmark.py --from-exports</code>.</p>"}
 </div>
-<div class="section-card">
+<div class="op-card">
   <h2>MVP scorecard {f"(n={sc.get('n')})" if sc else ""}</h2>
   {table}
 </div>
 {detail}
-<div class="section-card">
+<div class="op-card">
   <h2>How to run</h2>
   <pre class="box"># From repo root, venv active
 # Delivered capability (handoffs/STL/tokens) — show this to the team:
@@ -3242,7 +4514,7 @@ python scripts/run_benchmark.py --dry-run
 </div>
 <p class="note"><a href="/">← home</a> · <a href="/review">human review</a></p>
 """
-    return _console_shell(body, active="benchmark", title="ForgeCAD — Benchmark")
+    return _console_shell(body, active="benchmark", title="TrueSolids — Benchmark")
 
 
 def _gallery_page(run: str = None) -> bytes:
@@ -3252,23 +4524,17 @@ def _gallery_page(run: str = None) -> bytes:
     if run in ("", "showcase", "product", "work"):
         items = _load_showcase()
         body = f"""
-<div class="mkt-section mkt-work-page">
-  <p class="mkt-eyebrow">Work</p>
-  <h1 class="mkt-h2">Real exports</h1>
-  <div class="filter-row">
-    <button type="button" class="active" data-filter="all">All</button>
-    <button type="button" data-filter="single_solid">Single solid</button>
-    <button type="button" data-filter="assembly">Assembly</button>
-    <button type="button" data-filter="custom">Custom</button>
-    <button type="button" data-filter="joints">Joints</button>
-  </div>
-  <div class="work-grid">{_showcase_cards_html(items)}</div>
-  <p class="mkt-caption" style="margin-top:28px">
-    <a href="/studio">Start</a> · <a href="/gallery?run=current">Lab renders</a>
-  </p>
+
+<div class="filter-row op-chips gallery-filters">
+  <button type="button" class="active" data-filter="all">all</button>
+  <button type="button" data-filter="single_solid">single</button>
+  <button type="button" data-filter="assembly">assembly</button>
+  <button type="button" data-filter="custom">custom</button>
+  <button type="button" data-filter="joints">joints</button>
 </div>
+<div class="work-grid gallery-grid">{_showcase_cards_html(items)}</div>
 """
-        return _console_shell(body, active="gallery", title="ForgeCAD — Gallery", wide=True, viewer=True)
+        return _console_shell(body, active="gallery", title="TrueSolids — Gallery", wide=True, viewer=True)
 
     paths = []
     title = "Render gallery"
@@ -3317,313 +4583,544 @@ def _gallery_page(run: str = None) -> bytes:
 {grid}
 <p class="note" style="margin-top:16px"><a href="/board">← live board</a> · <a href="/status">focused live</a></p>
 """
-    return _console_shell(body, active="gallery", title="ForgeCAD — Gallery", wide=True)
+    return _console_shell(body, active="gallery", title="TrueSolids — Gallery", wide=True)
 
 
 def _board_page() -> bytes:
-    """Live multi-run board — polls /api/runs + optional focused timeline."""
-    cap = REGISTRY.max_concurrent() if REGISTRY else 1
+    """Live multi-run board — concurrent runs + activity feed (newest-first friendly)."""
     body = f"""
-<div class="status-head">
-  <h1>Live Board</h1>
-  <span class="badge on" id="board-cap">0 / {cap} active</span>
-  <a class="btn" href="/" style="text-decoration:none">+ New run</a>
-</div>
-
-<div class="board-layout">
-  <div class="section-card board-list-card">
-    <h2 style="margin-top:0">Active &amp; recent</h2>
+<div class="board-layout board-layout-v2">
+  <div class="op-card board-list-card">
+    <div class="op-card-h"><h2>Runs</h2></div>
     <div id="board-runs" class="board-runs">
       <p class="note">Loading…</p>
     </div>
   </div>
-  <div class="section-card board-detail-card">
-    <h2 style="margin-top:0">Run trace <span class="note" id="board-focus-id"></span></h2>
-    <p class="note" id="board-focus-meta">Click a run to see its step-by-step agent trace —
-    what the RLM thought, its input, and the host/kernel output for each step.</p>
-    <div id="board-trace" class="board-trace">
-      <p class="note">No run selected.</p>
-    </div>
-    <details style="margin-top:14px"><summary class="note">Host tool timeline</summary>
-      <div id="board-timeline" class="board-timeline mono-scroll">
-        <p class="note">No run selected.</p>
+  <div class="op-card board-detail-card">
+    <div class="op-card-h">
+      <div>
+        <h2>Activity</h2>
+        <p class="note" id="board-focus-meta" style="margin:4px 0 0"></p>
       </div>
-    </details>
-    <p class="note" style="margin-top:12px;margin-bottom:0">
-      <a id="board-open-live" href="/status">Open focused Live view →</a>
-      · <a href="/api/runs">raw JSON</a>
-      · <a href="/api/health">health</a>
-    </p>
+      <div class="board-detail-actions">
+        <span class="mono note" id="board-focus-id"></span>
+        <a class="op-link" id="board-open-live" href="/run">Live →</a>
+        <a class="op-link" id="board-open-result" href="/runs">Result →</a>
+      </div>
+    </div>
+    <div class="board-activity-tools" id="board-activity-tools" hidden>
+      <div class="board-activity-filters" role="group" aria-label="Filter steps">
+        <button type="button" class="board-act-chip is-active" data-act-filter="all">All</button>
+        <button type="button" class="board-act-chip" data-act-filter="pass">PASS</button>
+        <button type="button" class="board-act-chip" data-act-filter="fail">FAIL</button>
+        <button type="button" class="board-act-chip" data-act-filter="error">error</button>
+      </div>
+      <div class="board-activity-nav">
+        <button type="button" class="board-act-chip" id="board-act-order" title="Toggle step order">Newest first</button>
+        <button type="button" class="btn board-act-btn" id="board-act-latest" title="Jump to latest step">Latest</button>
+        <button type="button" class="btn board-act-btn secondary" id="board-act-oldest" title="Jump to first step">Oldest</button>
+      </div>
+    </div>
+    <div class="board-activity-wrap">
+      <div id="board-activity" class="board-activity">
+        <p class="note">Select a run</p>
+      </div>
+      <button type="button" class="board-jump-latest" id="board-jump-latest" hidden>
+        ↓ Jump to latest
+      </button>
+    </div>
   </div>
 </div>
-
-<style>
-.board-trace{{display:flex;flex-direction:column;gap:8px;max-height:66vh;overflow:auto}}
-.board-trace details{{border:1px solid #21262d;border-radius:10px;background:#0d1117;overflow:hidden}}
-.board-trace summary{{list-style:none;cursor:pointer;display:flex;align-items:center;gap:10px;
-  padding:10px 14px;font-size:13px}}
-.board-trace summary::-webkit-details-marker{{display:none}}
-.board-trace .tn{{font-family:'JetBrains Mono',monospace;color:#6e7681;min-width:34px}}
-.board-trace .th{{color:#c9d1d9;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}}
-.board-trace .chip{{font-size:10px;padding:2px 7px;border-radius:20px;font-weight:700}}
-.board-trace .chip.ok{{background:rgba(63,185,80,.18);color:#3fb950}}
-.board-trace .chip.err{{background:rgba(248,81,73,.18);color:#f85149}}
-.board-trace .lab{{font-size:10px;letter-spacing:.05em;color:#6e7681;text-transform:uppercase;padding:8px 14px 2px}}
-.board-trace pre{{margin:0 14px 12px;padding:10px 12px;background:#010409;border:1px solid #161b22;
-  border-radius:8px;font-family:'JetBrains Mono',monospace;font-size:11.5px;line-height:1.55;
-  color:#c9d1d9;max-height:280px;overflow:auto;white-space:pre-wrap}}
-.board-trace pre.out{{color:#8b949e}}
-</style>
 <script>
 window.__FORGECAD_BOARD__ = true;
-(function(){{
-  function esc(s){{return String(s==null?'':s).replace(/[&<>]/g,function(c){{
-    return {{'&':'&amp;','<':'&lt;','>':'&gt;'}}[c];}});}}
-  var host = document.getElementById('board-trace');
-  var meta = document.getElementById('board-focus-meta');
-  function renderTrace(steps, rid){{
-    if(!host) return;
-    if(!steps || !steps.length){{ host.innerHTML = '<p class="note">No trace steps recorded for this run yet.</p>';
-      if(meta) meta.textContent = 'Run '+rid+' — no steps yet.'; return; }}
-    if(meta) meta.textContent = steps.length + ' step(s) for run '+rid;
-    host.innerHTML = steps.map(function(s){{
-      var chip = s.verdict==='PASS' ? '<span class="chip ok">PASS</span>' :
-                 s.verdict==='FAIL' ? '<span class="chip err">FAIL</span>' : '';
-      if(s.error) chip += '<span class="chip err">error</span>';
-      var h = '<details><summary><span class="tn">#'+esc(s.step)+'</span>'+chip+
-              '<span class="th">'+esc(s.thought||('step '+s.step))+'</span></summary>';
-      if(s.input) h += '<div class="lab">input · what the RLM ran</div><pre>'+esc(s.input)+'</pre>';
-      if(s.output) h += '<div class="lab">output · host / kernel response</div><pre class="out">'+esc(s.output)+'</pre>';
-      return h + '</details>';
-    }}).join('');
-  }}
-  async function loadTrace(rid){{
-    if(!rid || !host) return;
-    host.innerHTML = '<p class="note">Loading trace…</p>';
-    try{{ var r = await fetch('/api/trace/'+encodeURIComponent(rid));
-      var d = await r.json(); renderTrace(d.steps||[], rid); }}
-    catch(e){{ host.innerHTML = '<p class="err">Failed to load trace: '+e+'</p>'; }}
-  }}
-  document.addEventListener('click', function(ev){{
-    var row = ev.target.closest && ev.target.closest('.board-row');
-    if(row && row.dataset.runId) loadTrace(row.dataset.runId);
-  }});
-  // auto-load the first run's trace shortly after the board populates
-  setTimeout(function(){{
-    var first = document.querySelector('.board-row');
-    if(first && first.dataset.runId) loadTrace(first.dataset.runId);
-  }}, 1500);
-}})();
+window.__TRUESOLIDS_BOARD__ = true;
+window.__TRUESOLIDS_TEMPORAL_UI__ = {json.dumps(_temporal_ui_url())};
+window.__TRUESOLIDS_TEMPORAL_NS__ = {json.dumps(os.environ.get("TEMPORAL_NAMESPACE", "default"))};
 </script>
 """
-    return _console_shell(body, active="board", title="ForgeCAD — Live Board", wide=True)
+    return _console_shell(body, active="board", title="TrueSolids — Live Board", wide=True)
 
 
 # ----------------------------------------------------------------- run drivers
 def _runs_page() -> bytes:
+    """Full history — same row schema as Dashboard top-3 (Design · Verdict · Tokens · Cost · Duration · When)."""
+    user = getattr(_TLS, "user", None) or {}
+    uname = (user.get("username") or "default").strip()
     try:
-        from temporal_harness import trace_store
-        conn = trace_store.connect()
-        rows = list(reversed(trace_store.all_runs(conn)))
+        import user_dashboard as ud
+        hist = ud.list_history_rows(uname, limit=200)
     except Exception as e:
-        return _page(f"<h1>Runs</h1><p class='note'>trace store unavailable: {html.escape(str(e))}</p>")
+        return _console_shell(
+            f"<p class='note'>History unavailable: {html.escape(str(e))}</p>",
+            active="runs", title="TrueSolids — History")
+    rows = hist.get("rows") or []
+    n = len(rows)
     if not rows:
-        return _page("<h1>Runs</h1><p class='note'>No runs recorded yet — start one from "
-                     "<a href='/'>New run</a>, or backfill history with "
-                     "<code>python -m temporal_harness.ingest</code>.</p>")
-    hdr = ("<h1>Runs " + _info("Every run ForgeCAD has done — click one to see its full inner loop: "
-           "the plans, the CadQuery code, every build/verify verdict, and the renders.") + "</h1>")
-    out = [hdr, "<div class='tablewrap'><table><tr><th>when</th><th>prompt</th><th>title</th>"
-           "<th>outcome</th><th>trust</th><th>iters</th><th>tokens</th></tr>"]
-    for r in rows:
-        oc = r.get("outcome") or "?"
-        cls = "ok" if oc == "accepted" else ("err" if oc == "besteffort" else "note")
-        toks = (r.get("prompt_tokens") or 0) + (r.get("completion_tokens") or 0)
-        rid = urllib.parse.quote(str(r.get("run_id") or ""))
-        title = html.escape(str(r.get("title") or "(untitled)"))
-        out.append(f"<tr><td>{html.escape(str(r.get('started_at') or '')[:19])}</td>"
-                   f"<td>{html.escape(str(r.get('prompt') or '')[:60])}</td>"
-                   f"<td><a href='/run_detail?run_id={rid}'>{title}</a></td>"
-                   f"<td class='{cls}'>{html.escape(oc)}</td>"
-                   f"<td>{html.escape(str(r.get('trust_tier') or '-'))}</td>"
-                   f"<td>{html.escape(str(r.get('num_build_iterations') or 0))}</td>"
-                   f"<td>{toks}</td></tr>")
-    out.append("</table></div>")
-    return _console_shell("\n".join(out), active="runs", title="ForgeCAD — Runs")
+        body = (
+            f'<div class="op-toolbar"><span></span>'
+            f'<a class="op-cta" href="/studio">+ Start design</a></div>'
+            f'<p class="note">No runs recorded yet.</p>'
+        )
+        return _console_shell(body, active="runs", title="TrueSolids — History")
+    body = (
+        f'<div class="op-toolbar">'
+        f'<p class="note op-toolbar-note">{n} runs</p>'
+        f'<a class="op-link" href="/home">← Dashboard</a></div>'
+        f'<div class="op-card">{_run_table_html(rows, include_when=True)}</div>'
+    )
+    return _console_shell(body, active="runs", title="TrueSolids — History", wide=True)
+
+
+def _synthetic_run_from_live(run_id: str) -> dict | None:
+    """When trace_store has no row yet (live Temporal/UI run), build a minimal run dict
+    from registry + on-disk exports + tracer events so Full trace never 404s mid-run."""
+    if not (run_id or "").strip():
+        return None
+    reg = None
+    try:
+        if REGISTRY is not None:
+            # Prefer exact id first, then aliases
+            reg = REGISTRY.get(run_id)
+            if not reg:
+                for a in _resolve_trace_run_ids(run_id):
+                    reg = REGISTRY.get(a)
+                    if reg:
+                        break
+    except Exception:
+        reg = None
+    steps = []
+    try:
+        steps = _trace_steps(run_id, limit=5) or []
+    except Exception:
+        steps = []
+    # Tracer in-memory/db events (host BVR timeline) even when JSONL not linked yet
+    n_events = 0
+    try:
+        from temporal_harness import tracer as _tr
+        n_events = len(_tr.recent_events(run_id, limit=5) or [])
+    except Exception:
+        n_events = 0
+    # Any export folder for this id?
+    export_paths = []
+    try:
+        for a in _resolve_trace_run_ids(run_id):
+            d = EXPORTS / a
+            if d.is_dir():
+                for p in sorted(d.glob("*"), key=lambda q: q.stat().st_mtime, reverse=True):
+                    if p.is_file() and p.suffix.lower() in (".stl", ".step", ".stp", ".json", ".py"):
+                        try:
+                            export_paths.append(str(p.relative_to(ROOT)))
+                        except ValueError:
+                            export_paths.append(str(p))
+            if export_paths:
+                break
+    except Exception:
+        pass
+    # Always succeed if registry knows this run (even empty exports / still designing)
+    if not reg and not steps and not export_paths and not n_events:
+        return None
+    # Prefer registry status; if only exports exist, treat as finished (gallery/history click)
+    st = str((reg or {}).get("status") or "").lower()
+    if not st:
+        st = "done" if export_paths else ("running" if n_events or steps else "unknown")
+    prompt = str((reg or {}).get("prompt") or (reg or {}).get("title") or run_id)
+    title = prompt[:80] if prompt else str(run_id)
+    # Prefer title from handoff when available
+    try:
+        for ep in export_paths:
+            if str(ep).endswith(".handoff.json"):
+                hp = _resolve_repo_file(ep) or (ROOT / str(ep).lstrip("/"))
+                if hp and Path(hp).is_file():
+                    h = json.loads(Path(hp).read_text(encoding="utf-8"))
+                    if h.get("title"):
+                        title = str(h.get("title"))[:80]
+                    if h.get("prompt") and not (reg or {}).get("prompt"):
+                        prompt = str(h.get("prompt"))
+                break
+    except Exception:
+        pass
+    outcome = "running"
+    final_verdict = None
+    if st in ("done", "accepted", "completed"):
+        outcome = "accepted"
+        final_verdict = "PASS" if export_paths else "accepted"
+    elif st in ("failed", "error"):
+        outcome = "failed"
+        final_verdict = "FAIL"
+    elif st == "cancelled":
+        outcome = "cancelled"
+    plan = None
+    try:
+        plan = _load_run_plan(run_id)
+    except Exception:
+        plan = None
+    return {
+        "run_id": run_id,
+        "title": (plan or {}).get("title") if isinstance(plan, dict) and (plan or {}).get("title") else title,
+        "prompt": prompt,
+        "final_verdict": final_verdict,
+        "outcome": outcome,
+        "trust_tier": "needs_review" if outcome == "accepted" else "—",
+        "assembly_kind": (plan or {}).get("assembly_kind") if isinstance(plan, dict) else "—",
+        "prompt_tokens": int((reg or {}).get("prompt_tokens") or 0),
+        "completion_tokens": int((reg or {}).get("completion_tokens") or 0),
+        "est_cost": (reg or {}).get("est_cost"),
+        "duration_s": (reg or {}).get("duration_s"),
+        "num_build_iterations": len(steps) or n_events or None,
+        "export_paths": export_paths,
+        "plan_json": plan if isinstance(plan, dict) else None,
+        "cadquery_code": None,
+        "_live_fallback": True,
+        "_live_status": st,
+    }
 
 
 def _run_detail_page(run_id) -> bytes:
+    """History / live artifact theater: 3D + renders + plan + CadQuery + agent steps.
+
+    Uses trace_store when available; falls back to registry + live trace steps for
+    in-flight Temporal/UI runs that are not ingested yet (so Full trace never 404s).
+    """
+    run = None
     try:
-        from temporal_harness import trace_store
-        conn = trace_store.connect()
-        run = trace_store.get_run(conn, run_id)
-        events = trace_store.events_for(conn, run_id)
-        steps = trace_store.steps_for(conn, run_id)
+        run = _get_run_by_any_id(run_id)
     except Exception as e:
-        return _page(f"<h1>Run</h1><p class='note'>trace store unavailable: {html.escape(str(e))}</p>")
-    if not run:
-        return _page(f"<h1>Run</h1><p class='err'>no run {html.escape(str(run_id))}</p>"
-                     "<p><a href='/runs'>&larr; all runs</a></p>")
-    rid = urllib.parse.quote(str(run_id))
-    b = [f"<h1>{html.escape(str(run.get('title') or 'Run'))}</h1>"]
-
-    # ---- 1. Summary ---------------------------------------------------------
-    toks = (run.get("prompt_tokens") or 0) + (run.get("completion_tokens") or 0)
-    b.append("<h2>Summary " + _info("The headline result of this run: what was asked, the final "
-             "verdict, the trust tier, how many build/verify iterations it took, and token spend.")
-             + "</h2>")
-    b.append(f"<p class='note'>prompt: {html.escape(str(run.get('prompt') or ''))}</p>")
-    b.append(f"<p>outcome: <b>{html.escape(str(run.get('outcome')))}</b> &middot; trust: "
-             f"{html.escape(str(run.get('trust_tier')))} &middot; verdict: "
-             f"{html.escape(str(run.get('final_verdict')))} &middot; iters: "
-             f"{html.escape(str(run.get('num_build_iterations')))} &middot; tokens: {toks} &middot; "
-             f"duration: {html.escape(str(run.get('duration_s') or '-'))}s &middot; "
-             f"kind: {html.escape(str(run.get('assembly_kind')))}</p>")
-    eps = run.get("export_paths") or []
-    if eps:
-        links = []
-        for ep in eps:
-            p = Path(ep)
-            name = p.name
-            try:
-                rel = p.relative_to(ROOT)
-            except ValueError:
-                try:
-                    rel = Path("exports") / p.relative_to(EXPORTS)
-                except ValueError:
-                    rel = Path("exports") / p.name
-            rel_quote = urllib.parse.quote(str(rel))
-            links.append(f"<a href='/download?path={rel_quote}'>{html.escape(name)}</a>")
-        b.append("<p>Download model: " + " &nbsp; ".join(links) + "</p>")
-
-    # ---- 1b. Agent trace (reliable: JSONL primary, SQLite fallback) --------
-    try:
-        _tsteps = _trace_steps(run_id)
-    except Exception:
-        _tsteps = []
-    if _tsteps:
-        b.append("<h2>Agent trace " + _info("Per-step: what the RLM ran (input) and the host/kernel "
-                 "response (output). JSONL log primary, trace-store fallback.") + "</h2>")
-        b.append(_trace_html(_tsteps))
-
-    # ---- 2. Renders ---------------------------------------------------------
-    title = run.get("title")
-    if title:
-        safe = _safe_label(title)
-        imgs = []
-        for stem in (f"output_{safe}", f"besteffort_{safe}"):
-            hits = sorted(RENDERS.rglob(f"{stem}.png"), key=lambda q: q.stat().st_mtime, reverse=True)
-            if hits:
-                imgs.append(hits[0])
-        if imgs:
-            b.append("<h2>Render</h2><div class='imgs' data-gallery>")
-            for fp in imgs:
-                rel = _render_url(fp)
-                b.append(f"<img src='/render?path={rel}' alt='{html.escape(fp.name)}'>")
-            b.append("</div>")
-
-    # ---- 3. ForgeCAD handoff (exact parametric JSON + exact CadQuery) -------
-    code = run.get("cadquery_code")
-    hjson = run.get("handoff_json")
-    b.append("<h2>ForgeCAD handoff " + _info("The exact, parametric handoff for downstream CAD: a "
-             "forgecad.handoff.v1 JSON (every operation, parameter or custom code, pattern, and the "
-             "EXACT resolved placement from the kernel build trace, plus the verification token) and "
-             "a runnable CadQuery .py. The STEP export is the exact B-rep handoff.") + "</h2>")
-    b.append("<p class='file-view-row'>"
-             f"<button type='button' class='btn cns-view-file' data-file-url='/cqscript?run_id={rid}' "
-             f"data-file-name='{html.escape(str(run.get('title') or rid))}.cq.py'>View CadQuery (.py)</button> "
-             f"<button type='button' class='btn cns-view-file' data-file-url='/handoff?run_id={rid}' "
-             f"data-file-name='{html.escape(str(run.get('title') or rid))}.handoff.json'>View handoff (.json)</button>"
-             "</p>"
-             "<p class='note'>Opens a preview — copy or download from there. Nothing downloads on a stray click.</p>")
-    if not (code and str(code).strip()):
-        b.append("<p class='note'>No CadQuery script stored for this run "
-                 "(the .handoff.json above can still be generated on demand).</p>")
-
-    # ---- 4. Final plan ------------------------------------------------------
-    plan = run.get("plan_json")
-    if isinstance(plan, dict):
-        b.append("<h2>Final plan " + _info("The authoritative GeometryPlan the kernel built — the "
-                 "geometry source of truth (the CadQuery above is reconstructed from this).")
-                 + "</h2>")
-        b.append("<details><summary>show plan JSON</summary><pre>"
-                 + html.escape(json.dumps(plan, indent=2)[:40000]) + "</pre></details>")
-
-    # ---- 5. Build / verify iterations --------------------------------------
-    if events:
-        b.append("<h2>Build / verify iterations " + _info("Each time the agent called the kernel: "
-                 "the verdict, which checks failed, the advisory fidelity status, and whether a "
-                 "token was minted.") + "</h2><div class='tablewrap'><table>"
-                 "<tr><th>step</th><th>verdict</th><th>failing checks</th><th>fidelity</th>"
-                 "<th>token</th><th>render</th></tr>")
-        for e in events:
-            v = e.get("verdict") or "?"
-            cls = "ok" if v == "PASS" else "err"
-            fc = ", ".join(e.get("failing_checks") or []) or "-"
-            thumb = "-"
-            rp = _resolve_render(e.get("png"))
-            if rp:
-                rel = _render_url(rp)
-                thumb = f"<a href='/render?path={rel}' target='_blank'>view</a>"
-            b.append(f"<tr><td>{html.escape(str(e.get('step')))}</td><td class='{cls}'>{v}</td>"
-                     f"<td>{html.escape(fc)}</td><td>{html.escape(str(e.get('fidelity_status') or '-'))}</td>"
-                     f"<td>{'minted' if e.get('token_minted') else '-'}</td><td>{thumb}</td></tr>")
-        b.append("</table></div>")
-
-    # ---- 6. Inner steps — full code + output + tokens + latency -------------
-    if steps:
-        b.append("<h2>Agent &mdash; step-by-step reasoning &amp; actions " + _info("The RLM's "
-                 "complete per-step working: the exact code it generated (its decision/action, "
-                 "including any CadQuery and its reasoning written as comments) and the response that "
-                 "came back, with tokens and timing. Captured from the run log.")
-                 + "</h2>"
-                 "<p class='note'>The exact code and comments the agent wrote each step — for this "
-                 "code-RLM, its reasoning <b>is</b> the code it writes.</p>")
-        for s in steps:
-            st_tok = (s.get("prompt_tokens") or 0) + (s.get("completion_tokens") or 0)
-            tools = ", ".join(s.get("tools") or []) or "-"
-            err = " !!ERROR" if s.get("has_error") else ""
-            llm_ms = s.get("llm_ms")
-            summ = (f"step {html.escape(str(s.get('step')))} &middot; {html.escape(tools)} &middot; "
-                    f"{st_tok} tok &middot; {html.escape(str(llm_ms if llm_ms is not None else '-'))}ms"
-                    f"{err}")
-            body = "<pre>" + html.escape(str(s.get("code") or "")[:20000]) + "</pre>"
-            outp = str(s.get("output") or "")
-            if outp.strip():
-                body += "<div class='note'>output / response:</div><pre>" + html.escape(outp[:20000]) + "</pre>"
-            pid = f"run-{html.escape(str(run_id))}-step-{html.escape(str(s.get('step')))}"
-            b.append(f"<details data-persist='{pid}'><summary>{summ}</summary>{body}</details>")
-        b.append("<p class='note'>Note: the engine exposes no separate hidden chain-of-thought "
-                 "(<code>reasoning_tokens=0</code>) — for this code-RLM, its \u201creasoning\u201d is "
-                 "the code + comments it writes, which is shown above in full.</p>")
+        # still try live fallback below
+        store_err = str(e)
     else:
-        # Fallback: parse the stored log directly if the steps table isn't populated.
-        lf = run.get("log_file")
-        if lf and os.path.exists(str(lf)):
+        store_err = None
+    if not run:
+        run = _synthetic_run_from_live(run_id)
+    if not run:
+        msg = f"no run {html.escape(str(run_id))}"
+        if store_err:
+            msg += f" <span class='note'>({html.escape(store_err)})</span>"
+        rid_q = urllib.parse.quote(str(run_id or ""))
+        return _console_shell(
+            f"<h1>Run</h1><p class='err'>{msg}</p>"
+            f"<p><a class='btn' href='/board?run={rid_q}'>Open on Live board</a> "
+            f"<a class='btn' href='/run?run={rid_q}'>Result theater</a> "
+            f"<a href='/runs'>&larr; History</a></p>",
+            active="runs", title="TrueSolids — Run")
+
+    rid = urllib.parse.quote(str(run_id))
+    title = str(run.get("title") or "Run")
+    prompt = str(run.get("prompt") or "")
+    toks = (run.get("prompt_tokens") or 0) + (run.get("completion_tokens") or 0)
+    verdict = str(run.get("final_verdict") or run.get("outcome") or "—")
+    trust = str(run.get("trust_tier") or "—")
+    kind = str(run.get("assembly_kind") or "—")
+    vu = verdict.upper()
+    import user_dashboard as _ud
+    # Live status pills: running uses distinct "live" class
+    live_st = str(run.get("_live_status") or "").lower()
+    if live_st in ("running", "queued", "quiet") or (vu in ("RUNNING", "—") and run.get("_live_fallback")):
+        pill = "live"
+        if not run.get("final_verdict"):
+            verdict = live_st or "running"
+    else:
+        pill = _ud.verdict_pill_class(verdict)
+    trust_pill = "ok" if trust in ("certified", "pass") else (
+        "warn" if "review" in trust.lower() or trust == "needs_review" else "warn")
+    toks_s = _ud.fmt_tokens(toks)
+    cost_s = _ud.fmt_cost(run.get("est_cost"))
+    dur_s = _ud.fmt_duration(run.get("duration_s"))
+    iters = run.get("num_build_iterations")
+    iters_s = str(iters) if iters is not None else "—"
+    # Agent step timeline (works for live + historical)
+    try:
+        trace_html = _trace_html(_trace_steps(run_id, limit=200))
+    except Exception:
+        trace_html = ""
+    live_banner = ""
+    if run.get("_live_fallback"):
+        live_st_for_banner = str(run.get("_live_status") or "").lower()
+        outcome_l = str(run.get("outcome") or "").lower()
+        # Only claim "in-progress" when the run is actually live; finished disk reconstructions
+        # (gallery / history clicks) use a quieter note or none.
+        if live_st_for_banner in ("running", "queued", "quiet") or outcome_l in ("running",):
+            live_banner = (
+                "<div class='banner t'>Live / in-progress run — not yet fully ingested into "
+                "history store. Showing registry status, exports on disk, and agent steps.</div>"
+            )
+        elif not run.get("final_verdict") and run.get("export_paths"):
+            live_banner = (
+                "<div class='banner t'>Reconstructed from exports on disk "
+                "(not fully ingested into history store). 3D and files below are real.</div>"
+            )
+
+    # STL + downloads from export_paths (may be list or JSON string)
+    stl_url = ""
+    dl_links = []
+    eps = run.get("export_paths") or []
+    if isinstance(eps, str):
+        try:
+            eps = json.loads(eps)
+        except Exception:
+            eps = [eps] if eps else []
+    resolved_files = []
+    seen_files = set()
+    for ep in eps:
+        p = _resolve_repo_file(str(ep))
+        if p is None:
+            continue
+        key = str(p)
+        if key in seen_files:
+            continue
+        seen_files.add(key)
+        resolved_files.append(p)
+    # Disk fallback: ONLY folders that belong to this run (never EXPORTS root → no cross-run STL).
+    if not any(p.suffix.lower() == ".stl" for p in resolved_files):
+        for a in _resolve_trace_run_ids(run_id):
+            folder = EXPORTS / a
+            if not folder.is_dir():
+                continue
             try:
-                pstes = _parse_steps(lf)
-                cs = [s for s in pstes if s["event_type"] in ("execution_result", "code_generated")
-                      and s["step"] not in (0, None) and s["code"].strip()]
-                if cs:
-                    b.append("<h2>Inner steps &mdash; code per step</h2>")
-                    b.append('<div class="toolbar">'
-                             '<button type="button" class="secondary" data-expand-all="details[data-persist]">Expand all</button>'
-                             '<button type="button" class="secondary" data-collapse-all="details[data-persist]">Collapse all</button>'
-                             '</div>')
-                    for s in cs[-60:]:
-                        head = next((c for c in s["code"].splitlines()
-                                     if c.strip() and not c.strip().startswith("#")), "step")
-                        err = " !!" if s.get("hasError") else ""
-                        pid = f"run-fb-{html.escape(str(s['step']))}"
-                        b.append(f"<details data-persist='{pid}'><summary>step {html.escape(str(s['step']))}: "
-                                 f"{html.escape(head.strip()[:90])}{err}</summary><pre>"
-                                 + html.escape(s["code"][:20000]) + "</pre></details>")
+                outs = sorted(folder.glob("output_*.stl"), key=lambda q: q.stat().st_mtime, reverse=True)
+                bests = sorted(folder.glob("besteffort_*.stl"), key=lambda q: q.stat().st_mtime, reverse=True)
+                any_stl = sorted(folder.glob("*.stl"), key=lambda q: q.stat().st_mtime, reverse=True)
+                for p in outs + bests + any_stl:
+                    if not p.is_file():
+                        continue
+                    key = str(p.resolve())
+                    if key in seen_files:
+                        continue
+                    seen_files.add(key)
+                    resolved_files.append(p.resolve())
             except Exception:
                 pass
+            if any(p.suffix.lower() == ".stl" for p in resolved_files):
+                break
+        # Alias substring match on folder names — require long needles to avoid collisions
+        if not any(p.suffix.lower() == ".stl" for p in resolved_files):
+            try:
+                for a in _run_id_aliases(run_id):
+                    if len(a) < 12:
+                        continue
+                    for d in EXPORTS.iterdir():
+                        if d.is_dir() and a in d.name:
+                            for p in sorted(d.glob("*.stl"), key=lambda q: q.stat().st_mtime, reverse=True):
+                                if p.is_file():
+                                    key = str(p.resolve())
+                                    if key not in seen_files:
+                                        seen_files.add(key)
+                                        resolved_files.append(p.resolve())
+                            break
+            except Exception:
+                pass
+    for p in resolved_files:
+        rel_s = _rel_under_root(p)
+        if not rel_s:
+            continue
+        if p.suffix.lower() == ".stl" and not stl_url:
+            stl_url = _asset_url(rel_s)
+        label = p.suffix.upper().lstrip(".") or p.name
+        if p.name.startswith("besteffort_"):
+            label = f"{label} · besteffort"
+        elif p.name.startswith("output_"):
+            label = f"{label} · final"
+        elif p.name.startswith("."):
+            label = p.name  # e.g. .pipeline_state.json
+        dl_links.append(
+            f'<a class="gallery-act" href="/download?path={urllib.parse.quote(rel_s)}" download>'
+            f'{html.escape(label)} · {html.escape(p.name[:40])}</a>')
 
-    # link to gallery for this run if we can infer a folder
-    b.append("<p><a href='/runs'>&larr; all runs</a> · <a href='/gallery'>gallery</a></p>")
-    return _console_shell("\n".join(b), active="runs", title="ForgeCAD — Run detail")
+    # Renders
+    imgs_html = ""
+    safe = _safe_label(title)
+    img_paths = []
+    for stem in (f"output_{safe}", f"besteffort_{safe}"):
+        hits = sorted(RENDERS.rglob(f"{stem}.png"), key=lambda q: q.stat().st_mtime, reverse=True)
+        if hits:
+            img_paths.append(hits[0])
+    if not img_paths:
+        try:
+            for a in _resolve_trace_run_ids(run_id):
+                rdir = RENDERS / a
+                if rdir.is_dir():
+                    for p in sorted(rdir.glob("*.png"), key=lambda q: q.stat().st_mtime, reverse=True)[:6]:
+                        img_paths.append(p)
+                if img_paths:
+                    break
+        except Exception:
+            pass
+    if not img_paths:
+        try:
+            for p in sorted(RENDERS.rglob("*.png"), key=lambda q: q.stat().st_mtime, reverse=True)[:8]:
+                if str(run_id)[:12] in str(p) or safe[:12] in p.name:
+                    img_paths.append(p)
+                    if len(img_paths) >= 4:
+                        break
+        except Exception:
+            pass
+    if img_paths:
+        imgs_html = '<div class="history-renders imgs" data-gallery>'
+        for fp in img_paths[:6]:
+            rel = _render_url(fp)
+            imgs_html += f"<img src='/render?path={rel}' alt='{html.escape(fp.name)}' loading='lazy'>"
+        imgs_html += "</div>"
+
+    plan = run.get("plan_json")
+    if isinstance(plan, dict):
+        plan_pre = html.escape(json.dumps(plan, indent=2, default=str)[:50000])
+        plan_panel = (
+            f'<details class="review-panel history-panel">'
+            f'<summary>Geometry plan</summary>'
+            f'<pre class="review-pre history-pre">{plan_pre}</pre>'
+            f'</details>'
+        )
+    else:
+        plan_panel = (
+            f'<details class="review-panel history-panel">'
+            f'<summary>Geometry plan</summary>'
+            f'<pre class="review-pre note">No plan JSON stored for this run.</pre>'
+            f'</details>'
+        )
+
+    code = run.get("cadquery_code")
+    if code and str(code).strip():
+        code_panel = (
+            f'<details class="review-panel history-panel" open>'
+            f'<summary>CadQuery</summary>'
+            f'<pre class="review-pre history-pre">{html.escape(str(code)[:60000])}</pre>'
+            f'</details>'
+        )
+    else:
+        code_panel = (
+            f'<details class="review-panel history-panel" open>'
+            f'<summary>CadQuery</summary>'
+            f'<pre class="review-pre" data-load-url="/cqscript?run_id={rid}">loading…</pre>'
+            f'</details>'
+        )
+    json_panel = (
+        f'<details class="review-panel history-panel">'
+        f'<summary>Handoff JSON</summary>'
+        f'<pre class="review-pre" data-load-url="/handoff?run_id={rid}">loading…</pre>'
+        f'</details>'
+    )
+
+    # Mounted by forgecad.js on DOMContentLoaded (viewer.js loads first) — no inline race
+    stl_host = (
+        f'<div class="history-viewer">'
+        f'<div class="gallery-toolbar history-view-modes" role="toolbar" aria-label="View mode">'
+        f'<button type="button" class="gallery-mode active" data-mode="solid" data-history-mode="solid">Solid</button>'
+        f'<button type="button" class="gallery-mode" data-mode="wireframe" data-history-mode="wireframe">Wireframe</button>'
+        f'<button type="button" class="gallery-mode" data-mode="xray" data-history-mode="xray">X-ray</button>'
+        f'</div>'
+        f'<div id="history-stl" class="stl-viewer-host history-stl" data-stl="{html.escape(stl_url)}" data-mode="solid">'
+        f'<div class="stl-viewer-loading">'
+        f'{"Loading 3D model…" if stl_url else "No STL export for this run"}</div></div>'
+        f'</div>'
+    )
+
+    chips = (
+        f'<span class="op-pill {pill}">{html.escape(verdict)}</span> '
+        f'<span class="op-pill {trust_pill}">{html.escape(trust)}</span>'
+    )
+
+    body = f"""
+{live_banner}
+<article class="op-card history-detail-card review-card">
+  <div class="review-card-head history-detail-head">
+    <div>
+      <h2 class="review-title">{html.escape(title)}</h2>
+      <p class="note review-prompt">{html.escape(prompt[:180])}</p>
+    </div>
+    <div class="history-head-meta">
+      <div class="review-chips">{chips}</div>
+      <a class="op-link" href="/run?run={rid}">Result →</a>
+      <a class="op-link" href="/board?run={rid}">Board →</a>
+      <a class="op-link" href="/runs">← History</a>
+    </div>
+  </div>
+  <div class="history-theater">
+    <div class="history-main">
+      {stl_host}
+      {imgs_html}
+    </div>
+    <aside class="history-side">
+      <div class="history-side-h">Run metrics</div>
+      <div class="mem-fields history-metrics">
+        <div><span class="mem-k">tokens</span><b class="mono">{html.escape(toks_s)}</b></div>
+        <div><span class="mem-k">cost</span><b class="mono">{html.escape(cost_s)}</b></div>
+        <div><span class="mem-k">duration</span><b class="mono">{html.escape(dur_s)}</b></div>
+        <div><span class="mem-k">iters</span><b class="mono">{html.escape(iters_s)}</b></div>
+        <div><span class="mem-k">kind</span><b>{html.escape(kind)}</b></div>
+        <div><span class="mem-k">trust</span><b>{html.escape(trust)}</b></div>
+      </div>
+      <div class="history-side-h" style="margin-top:16px">Exports</div>
+      <div class="gallery-actions history-dls">
+        {"".join(dl_links) or '<span class="note">No downloads</span>'}
+      </div>
+      <div class="history-side-h" style="margin-top:16px">Inspect</div>
+      <div class="gallery-actions">
+        <button type="button" class="gallery-act cns-view-file" data-file-url="/cqscript?run_id={rid}"
+          data-file-name="{html.escape(title)}.cq.py">View CadQuery</button>
+        <button type="button" class="gallery-act cns-view-file" data-file-url="/handoff?run_id={rid}"
+          data-file-name="{html.escape(title)}.handoff.json">View JSON</button>
+        <a class="gallery-act" href="/board?run={rid}">Live board</a>
+      </div>
+    </aside>
+  </div>
+</article>
+<div class="op-card history-trace-card" style="margin-top:16px">
+  <div class="op-card-h"><h2>Agent steps</h2>
+    <a class="op-link" href="/board?run={rid}">Open on board →</a></div>
+  {trace_html or "<p class='note'>No agent steps yet.</p>"}
+</div>
+<div class="history-panels">
+  {plan_panel}
+  {code_panel}
+  {json_panel}
+</div>
+<script>
+(function(){{
+  function looksLikeHtml(t){{
+    var s = (t||'').trim().slice(0, 80).toLowerCase();
+    return s.indexOf('<!doctype') === 0 || s.indexOf('<html') === 0;
+  }}
+  function loadPre(pre){{
+    var url = pre.getAttribute('data-load-url');
+    if(!url || pre.getAttribute('data-loaded')) return;
+    pre.setAttribute('data-loaded','1');
+    fetch(url,{{credentials:'same-origin'}}).then(function(r){{
+      return r.text().then(function(t){{ return {{ok:r.ok, t:t}}; }});
+    }}).then(function(res){{
+      var t = res.t || '';
+      if(looksLikeHtml(t) || !res.ok){{
+        pre.textContent = res.ok ? '(script unavailable)' : (t.slice(0, 500) || '(unavailable)');
+        return;
+      }}
+      pre.textContent = t.slice(0, 40000) || '(empty)';
+    }}).catch(function(){{ pre.textContent = '(unavailable)'; }});
+  }}
+  document.querySelectorAll('pre.review-pre[data-load-url]').forEach(function(pre){{
+    var det = pre.closest('details');
+    if(det && det.open) loadPre(pre);
+    if(det) det.addEventListener('toggle', function(){{ if(det.open) loadPre(pre); }});
+  }});
+  // Solid / Wireframe / X-ray on history stage (same as gallery)
+  var host = document.getElementById('history-stl');
+  var tb = document.querySelector('.history-view-modes');
+  if(tb && host){{
+    tb.addEventListener('click', function(e){{
+      var btn = e.target.closest('[data-history-mode]');
+      if(!btn) return;
+      var mode = btn.getAttribute('data-history-mode') || 'solid';
+      tb.querySelectorAll('.gallery-mode').forEach(function(b){{
+        b.classList.toggle('active', b === btn);
+      }});
+      host.setAttribute('data-mode', mode);
+      var api = host._stageApi;
+      if(api && typeof api.setMode === 'function') api.setMode(mode);
+      else if(window.ForgeCADViewer && typeof window.ForgeCADViewer.setMode === 'function')
+        window.ForgeCADViewer.setMode(host, mode);
+    }});
+  }}
+}})();
+</script>
+"""
+    return _console_shell(body, active="runs", title=f"TrueSolids — {title}", wide=True, viewer=True)
 
 
 def _analytics_page() -> bytes:
@@ -3637,7 +5134,7 @@ def _analytics_page() -> bytes:
     badges = (f"<span class='badge on'>accepted {s.get('accepted')}</span> "
               f"<span class='badge off'>besteffort {s.get('besteffort')}</span> "
               f"<span class='badge off'>accepted_rate {s.get('accepted_rate')}</span>")
-    return _console_shell(f"<h1>Analytics</h1><p>{badges}</p><pre class='box'>" + html.escape(rep) + "</pre>", active="board", title="ForgeCAD — Analytics")
+    return _console_shell(f"<h1>Analytics</h1><p>{badges}</p><pre class='box'>" + html.escape(rep) + "</pre>", active="board", title="TrueSolids — Analytics")
 
 
 def _temporal_page(msg: str = "") -> bytes:
@@ -3685,59 +5182,61 @@ def _temporal_page(msg: str = "") -> bytes:
     )
     ui = html.escape(str(s.get("web_ui_url") or _temporal_ui_url()))
     if s.get("web_ui_reachable"):
-        dash = (f"<p class='note'>Inspect workflows: "
-                f"<a href='{ui}' target='_blank' rel='noopener'>Temporal Web UI ↗</a></p>")
+        dash = (f"<a class='op-link' href='{ui}' target='_blank' rel='noopener'>"
+                f"Temporal Web UI ↗</a>")
     else:
-        dash = (f"<p class='note'>Dashboard URL <code>{ui}</code> is <b>not reachable</b> — "
-                f"fix the conflict above before using durable runs.</p>")
+        dash = f"<span class='note'>Web UI unreachable · <code>{ui}</code></span>"
 
-    hint = ("<p class='note'>Starting can take a few seconds. When <b>healthy</b>, durable runs "
-            "appear under <a href='/runs'>Runs</a>. Direct mode still works with Temporal off.</p>")
-
-    # Recent durable runs — every Temporal run, linked to its detail + the Temporal Web UI workflow.
+    # Recent durable runs — LIVE Temporal server
     dur_html = ""
     try:
-        rows = REGISTRY.list_runs(limit=80) if REGISTRY is not None else []
-        durs = [r for r in rows if (r.get("mode") == "temporal") or r.get("workflow_id")]
+        wfs = _list_temporal_workflows(40)
         ns = os.environ.get("TEMPORAL_NAMESPACE", "default")
         ui_base = str(s.get("web_ui_url") or _temporal_ui_url()).rstrip("/")
         items = []
-        for r in durs[:30]:
-            rid = r.get("run_id") or r.get("workflow_id") or ""
-            wid = r.get("workflow_id") or rid
-            title = r.get("title") or r.get("prompt") or rid
-            status = str(r.get("status") or "?")
-            live = status in ("running", "queued")
+        for wf in wfs:
+            wid = wf.get("wid") or ""
+            rr = REGISTRY.get(wid) if REGISTRY is not None else None
+            label = (rr or {}).get("prompt") or (rr or {}).get("title") or wid
+            status = str(wf.get("status") or "?")
+            live = status.lower() in ("running", "started")
             wf_link = f"{ui_base}/namespaces/{ns}/workflows/{urllib.parse.quote(str(wid))}"
             items.append(
-                f"<tr><td><a href='/run?run={urllib.parse.quote(str(rid))}'>"
-                f"{html.escape(str(title)[:60])}</a></td>"
+                f"<tr><td><a href='/run?run={urllib.parse.quote(str(wid))}'>"
+                f"{html.escape(str(label)[:60])}</a></td>"
                 f"<td><span class='badge {'live' if live else 'on'}'>{html.escape(status)}</span></td>"
                 f"<td><code>{html.escape(str(wid))}</code></td>"
                 f"<td><a href='{html.escape(wf_link)}' target='_blank' rel='noopener'>Temporal &#8599;</a></td></tr>")
         if items:
-            dur_html = ("<div class='section-card'><h2>Recent durable runs</h2>"
-                        "<div class='tablewrap'><table><tr><th>run</th><th>status</th>"
-                        "<th>workflow id</th><th>Web&nbsp;UI</th></tr>" + "".join(items)
+            dur_html = ("<div class='op-card'><div class='op-card-h'><h2>Recent durable runs</h2>"
+                        f"<a class='op-link' href='/runs'>History →</a></div>"
+                        "<div class='tablewrap op-table'><table><tr><th>Run</th><th>Status</th>"
+                        "<th>Workflow ID</th><th>Web UI</th></tr>" + "".join(items)
                         + "</table></div></div>")
         else:
-            dur_html = ("<div class='section-card'><h2>Recent durable runs</h2>"
-                        "<p class='note'>No durable runs yet — start one from "
-                        "<a href='/studio'>New design</a> (durable is the default when Temporal is "
-                        "healthy) and it will appear here and in the Temporal Web UI.</p></div>")
+            dur_html = ("<div class='op-card'><div class='op-card-h'><h2>Recent durable runs</h2></div>"
+                        "<p class='note'>No live workflows. "
+                        "<a href='/studio'>Start a design</a>.</p></div>")
     except Exception as e:
         print(f"[ui] durable runs list failed: {e}", flush=True)
         dur_html = ""
 
-    body = (f"<h1>Temporal control {_info('Multi-signal health: gRPC, Web UI, worker, ownership.')}</h1>"
-            + note + badges + f"<div style='margin:12px 0'>{toggle}</div>" + dash + hint + dur_html)
+    # Compact controls: Start/Stop + Web UI. Health is in badges only (no duplicate KPI cards).
+    controls = (
+        f"<div class='op-toolbar durability-controls' style='margin:12px 0 16px'>"
+        f"<div style='display:flex;flex-wrap:wrap;gap:8px;align-items:center'>{toggle} {dash}</div>"
+        f"</div>"
+    )
+    body = note + badges + controls + dur_html
     wt = _tail(LOGS / "temporal_worker.log")
     stlog = _tail(LOGS / "temporal_server.log")
     if wt:
-        body += "<div class='section-card'><h2>worker log (tail)</h2><pre class='box'>" + html.escape(wt) + "</pre></div>"
+        body += ("<details class='op-footnote'><summary>Worker log (tail)</summary>"
+                 f"<pre class='box'>{html.escape(wt)}</pre></details>")
     if stlog:
-        body += "<div class='section-card'><h2>server log (tail)</h2><pre class='box'>" + html.escape(stlog) + "</pre></div>"
-    return _console_shell(body, active="temporal", title="ForgeCAD — Durability")
+        body += ("<details class='op-footnote'><summary>Server log (tail)</summary>"
+                 f"<pre class='box'>{html.escape(stlog)}</pre></details>")
+    return _console_shell(body, active="temporal", title="TrueSolids — Durability")
 
 
 def _register_review_from_result(prompt, result, error=None, start_ts=None, run_id=None):
@@ -4395,23 +5894,151 @@ def _apply_plan_params(plan: dict, overrides: list) -> dict:
     return p
 
 
-def _load_run_plan(run_id: str):
-    """Load a run's plan dict: trace_store first (plan_json), then plan_store 'latest'. Fail-open."""
-    plan = None
+def _plan_from_handoff_features(handoff: dict) -> dict | None:
+    """Rebuild a GeometryPlan-shaped dict from handoff.features (for sliders when plan_dict missing)."""
+    if not isinstance(handoff, dict):
+        return None
+    feats = handoff.get("features") or []
+    if not feats:
+        return None
+    seq = []
+    for f in feats:
+        if not isinstance(f, dict):
+            continue
+        if f.get("kind") == "custom" or f.get("primitive_type") == "custom":
+            continue
+        pt = f.get("primitive_type")
+        if not pt:
+            continue
+        params = f.get("parameters") or {}
+        if not isinstance(params, dict):
+            continue
+        step = {
+            "sequence_id": int(f.get("id") or f.get("sequence_id") or (len(seq) + 1)),
+            "name": f.get("name") or f"step_{len(seq)+1}",
+            "primitive_type": pt,
+            "parameters": params,
+            "operation": f.get("operation") or "new",
+            "rationale": f.get("rationale") or f.get("name") or pt,
+        }
+        if f.get("part"):
+            step["part"] = f["part"]
+        if f.get("attach"):
+            step["attach"] = f["attach"]
+        pl = f.get("placement") or {}
+        if isinstance(pl, dict):
+            if pl.get("translation") is not None:
+                step["position"] = list(pl["translation"])
+            if pl.get("rotation_deg") is not None:
+                step["rotation"] = list(pl["rotation_deg"])
+        seq.append(step)
+    if not seq:
+        return None
+    return {
+        "title": handoff.get("title") or "Design",
+        "assembly_kind": handoff.get("assembly_kind") or "single_solid",
+        "primitives_sequence": seq,
+        "requirements": [],
+        "assumptions": ["reconstructed_from_handoff_features"],
+    }
+
+
+def _load_measured_bbox(run_id: str) -> dict | None:
+    """measured_bbox from handoff if present (mm)."""
     try:
-        from temporal_harness import trace_store
-        conn = trace_store.connect()
-        run = trace_store.get_run(conn, run_id) if run_id else None
-        if run and isinstance(run.get("plan_json"), dict):
-            plan = run["plan_json"]
+        for a in _resolve_trace_run_ids(run_id):
+            d = EXPORTS / a
+            if not d.is_dir():
+                continue
+            for hp in sorted(d.glob("*.handoff.json"), key=lambda q: q.stat().st_mtime, reverse=True):
+                try:
+                    h = json.loads(hp.read_text(encoding="utf-8"))
+                    bb = h.get("measured_bbox")
+                    if isinstance(bb, dict) and bb:
+                        return bb
+                except Exception:
+                    continue
     except Exception:
-        plan = None
-    if plan is None and plan_store is not None:
-        try:
-            plan = plan_store.load_plan("latest")
-        except Exception:
-            plan = None
-    return plan
+        pass
+    return None
+
+
+def _load_run_plan(run_id: str):
+    """Load GeometryPlan for param sliders / rebuild — **strict run isolation**.
+
+    Never returns plan_store "latest" (that leaked previous runs into other result pages).
+    Only loads from sources that belong to this exact run_id / its aliases.
+
+    Order:
+      1. trace_store plan_json (alias match)
+      2. exports/<exact-alias>/.pipeline_state.json → plan_dict
+         (reject if run_label present and does not match this run)
+      3. exports/<exact-alias>/*.handoff.json features → synthetic plan
+    Missing run_id or no plan → None.
+    """
+    rid = (run_id or "").strip()
+    if not rid:
+        return None  # never invent a plan for "no run"
+
+    aliases = set(_resolve_trace_run_ids(rid))
+    aliases.add(rid)
+
+    def _label_ok(label: str) -> bool:
+        lab = (label or "").strip()
+        if not lab:
+            return True  # unknown — allow
+        if lab in aliases or rid in lab or lab in rid:
+            return True
+        for a in aliases:
+            if len(a) >= 10 and (a in lab or lab in a):
+                return True
+        return False
+
+    # 1) Trace store
+    try:
+        run = _get_run_by_any_id(rid)
+        if run and isinstance(run.get("plan_json"), dict):
+            pj = run["plan_json"]
+            if pj.get("primitives_sequence"):
+                return pj
+    except Exception:
+        pass
+
+    # 2) Pipeline state — exact folder names only (no loose substring walks)
+    try:
+        for a in _resolve_trace_run_ids(rid):
+            folder = EXPORTS / a
+            ps = folder / ".pipeline_state.json"
+            if not ps.is_file():
+                continue
+            data = json.loads(ps.read_text(encoding="utf-8"))
+            # Prefer matching run_label when present
+            rl = str(data.get("run_label") or data.get("run_id") or "")
+            if rl and not _label_ok(rl):
+                continue
+            pd = data.get("plan_dict")
+            if isinstance(pd, dict) and pd.get("primitives_sequence"):
+                return pd
+    except Exception:
+        pass
+
+    # 3) Handoff under exact export folder only
+    try:
+        for a in _resolve_trace_run_ids(rid):
+            d = EXPORTS / a
+            if not d.is_dir():
+                continue
+            for hp in sorted(d.glob("*.handoff.json"), key=lambda q: q.stat().st_mtime, reverse=True):
+                try:
+                    h = json.loads(hp.read_text(encoding="utf-8"))
+                    syn = _plan_from_handoff_features(h)
+                    if syn:
+                        return syn
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return None
 
 
 def _rebuild_and_export(plan: dict, run_id: str, save: bool = False) -> dict:
@@ -4465,12 +6092,15 @@ def _rebuild_and_export(plan: dict, run_id: str, save: bool = False) -> dict:
         render_url = "/render?path=" + urllib.parse.quote(str(Path(png).relative_to(ROOT)))
     except Exception as e:
         print(f"[ui] variant render warning: {e}", flush=True)
+    stl_url = None
     try:
         edir.mkdir(parents=True, exist_ok=True)
         import cadquery as cq
         stl, step = edir / f"{base}.stl", edir / f"{base}.step"
         cq.exporters.export(solid, str(stl))
         cq.exporters.export(solid, str(step))
+        stl_rel = str(stl.relative_to(ROOT)).replace("\\", "/")
+        stl_url = "/asset?path=" + urllib.parse.quote(stl_rel)
         for f in (stl, step):
             downloads.append({"name": f.name,
                               "url": "/download?path=" + urllib.parse.quote(str(f.relative_to(ROOT)))})
@@ -4482,42 +6112,249 @@ def _rebuild_and_export(plan: dict, run_id: str, save: bool = False) -> dict:
             saved = plan_store.save_plan(plan, label=(plan.get("title") or "variant") + "_variant")
         except Exception as e:
             print(f"[ui] variant save warning: {e}", flush=True)
+    measured = None
+    try:
+        mb = (v or {}).get("measured_bbox") or (meta or {}).get("measured_bbox")
+        if isinstance(mb, dict):
+            measured = mb
+        elif solid is not None:
+            # bbox from solid if verify didn't attach one
+            bb = solid.val().BoundingBox() if hasattr(solid, "val") else None
+            if bb is not None:
+                measured = {
+                    "width": round(float(bb.xlen), 4),
+                    "length": round(float(bb.ylen), 4),
+                    "height": round(float(bb.zlen), 4),
+                }
+    except Exception:
+        measured = None
     return {"ok": True, "verdict": "PASS", "failing_checks": [], "token_minted": token_minted,
-            "render_url": render_url, "downloads": downloads, "saved": saved}
+            "render_url": render_url, "stl_url": stl_url, "downloads": downloads, "saved": saved,
+            "measured_bbox": measured}
 
 
 # ------------------------------------------------- Per-step agent trace (Task 7)
+def _run_id_aliases(run_id: str) -> list:
+    """Board / UI / review / trace id variants worth searching (no unrelated guesses)."""
+    rid = (run_id or "").strip()
+    if not rid:
+        return []
+    out = [rid]
+    bare = rid
+    for pref in ("ui-forgecad-ui-", "ui-forgecad-", "forgecad-ui-", "ui-", "forgecad-"):
+        if bare.startswith(pref):
+            bare = bare[len(pref):]
+            break
+    for v in (
+        bare,
+        f"forgecad-{bare}" if bare and not str(bare).startswith("forgecad") else None,
+        f"forgecad-ui-{bare}" if bare else None,
+        f"ui-{bare}" if bare else None,
+        f"ui-forgecad-{bare}" if bare else None,
+    ):
+        if v and v not in out:
+            out.append(v)
+    m = re.search(r"(\d{10,})$", rid)
+    if m:
+        ts = m.group(1)
+        if ts not in out:
+            out.append(ts)
+    return out
+
+
+def _registry_log_path(run_id: str):
+    """Absolute Path to geometry_planning JSONL from registry, or None."""
+    if not run_id or REGISTRY is None:
+        return None
+    try:
+        r = REGISTRY.get(run_id) or {}
+        for p in (r.get("log_file"), (r.get("result") or {}).get("log_file")
+                  if isinstance(r.get("result"), dict) else None):
+            if p and Path(p).is_file():
+                return Path(p)
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_trace_run_ids(run_id: str) -> list:
+    """Map board/ui keys → trace-store run_ids; always includes original aliases."""
+    aliases = _run_id_aliases(run_id)
+    found = list(aliases)
+    if not run_id:
+        return found
+    try:
+        from temporal_harness import trace_store
+        conn = trace_store.connect()
+        for a in list(aliases):
+            try:
+                row = conn.execute(
+                    "SELECT run_id FROM runs WHERE run_id = ? LIMIT 1", (a,)
+                ).fetchone()
+                if row:
+                    rid = row["run_id"] if hasattr(row, "keys") else row[0]
+                    if rid and rid not in found:
+                        found.append(rid)
+            except Exception:
+                pass
+            try:
+                rows = conn.execute(
+                    "SELECT run_id FROM runs WHERE export_paths LIKE ? "
+                    "ORDER BY started_at DESC LIMIT 8",
+                    (f"%{a}%",),
+                ).fetchall()
+                for row in rows:
+                    rid = row["run_id"] if hasattr(row, "keys") else row[0]
+                    if rid and rid not in found:
+                        found.append(rid)
+            except Exception:
+                pass
+        # trailing millis → nearby started_at / run_id prefix
+        m = re.search(r"(\d{13})$", str(run_id))
+        if m:
+            ts = m.group(1)
+            try:
+                rows = conn.execute(
+                    "SELECT run_id FROM runs WHERE run_id LIKE ? OR CAST(started_at AS TEXT) LIKE ? "
+                    "ORDER BY started_at DESC LIMIT 8",
+                    (f"{ts[:10]}%", f"%{ts[:10]}%"),
+                ).fetchall()
+                for row in rows:
+                    rid = row["run_id"] if hasattr(row, "keys") else row[0]
+                    if rid and rid not in found:
+                        found.append(rid)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return found
+
+
+def _get_run_by_any_id(run_id: str):
+    """trace_store run dict for board/ui/trace id, or None."""
+    if not run_id:
+        return None
+    try:
+        from temporal_harness import trace_store
+        conn = trace_store.connect()
+        for rid in _resolve_trace_run_ids(run_id):
+            run = trace_store.get_run(conn, rid)
+            if run:
+                return run
+    except Exception:
+        pass
+    return None
+
+
 def _find_run_log(run_id: str):
-    """Best-effort map a run_id to its geometry_planning JSONL (head match, else most recent)."""
+    """Map run_id to its geometry_planning JSONL. Never falls back to an unrelated latest log.
+
+    RLM logs use an internal run_id (e.g. 1783987020415-75pb8wdhz) that is NOT the forgecad-*
+    workflow id. So after alias / registry log_file miss, we match by distinctive prompt tokens
+    within a time window of the registry start_ts — never plain mtime-latest.
+    """
+    if not (run_id or "").strip():
+        return None
+    for a in _run_id_aliases(run_id):
+        reg = _registry_log_path(a)
+        if reg:
+            return reg
+    needles = []
+    for rid in _resolve_trace_run_ids(run_id):
+        for a in _run_id_aliases(rid):
+            if a and a not in needles:
+                needles.append(a)
+    # Prefer longer needles first (avoid short digit collisions)
+    needles.sort(key=lambda x: -len(x))
+    # Prompt tokens for content match (RLM log does not embed forgecad-* id)
+    prompt = ""
+    start_ts = 0.0
+    try:
+        if REGISTRY is not None:
+            for a in _run_id_aliases(run_id):
+                r = REGISTRY.get(a)
+                if r:
+                    prompt = str(r.get("prompt") or "")
+                    start_ts = float(r.get("start_ts") or 0.0)
+                    break
+    except Exception:
+        pass
+    prompt_needles = []
+    if prompt:
+        # Distinctive chunks: full prompt (short), multi-digit dims, long tokens
+        p_low = prompt.lower()
+        if len(prompt) >= 12:
+            prompt_needles.append(prompt[:80])
+        for tok in re.findall(r"[A-Za-z][\w\-]{3,}|\d+(?:x\d+)+|\d+\s*mm", prompt):
+            t = tok.strip()
+            if len(t) >= 4 and t.lower() not in (
+                "design", "with", "from", "that", "this", "have", "standard", "industry"
+            ):
+                prompt_needles.append(t)
+        # de-dupe preserve order
+        seen = set()
+        uniq = []
+        for t in prompt_needles:
+            k = t.lower()
+            if k not in seen:
+                seen.add(k)
+                uniq.append(t)
+        prompt_needles = uniq[:12]
     try:
         cands = sorted(LOGS.glob("geometry_planning_*.jsonl"),
                        key=lambda x: x.stat().st_mtime, reverse=True)
     except Exception:
         return None
-    if run_id:
-        needle = str(run_id).replace("forgecad-ui-", "").replace("forgecad-", "")
+    for c in cands[:100]:
+        try:
+            head = c.read_text(errors="ignore")[:250000]
+        except Exception:
+            continue
+        for n in needles:
+            if len(n) < 8:
+                continue
+            if n in head:
+                return c
+    # Content match: ≥2 distinctive prompt tokens in log, prefer mtime near start_ts
+    if prompt_needles and len(prompt_needles) >= 2:
+        scored = []
         for c in cands[:40]:
             try:
-                head = c.read_text(errors="ignore")[:8000]
-                if run_id in head or (needle and needle in head):
-                    return c
+                st = c.stat()
+                head = c.read_text(errors="ignore")[:400000]
             except Exception:
                 continue
-    return cands[0] if cands else None
+            hits = sum(1 for t in prompt_needles if t in head or t.lower() in head.lower())
+            if hits < 2:
+                continue
+            # Time proximity score (lower is better); allow ±2h window when start_ts known
+            age = abs(st.st_mtime - start_ts) if start_ts else 0.0
+            if start_ts and age > 7200:
+                continue
+            scored.append((hits, -age, c))
+        if scored:
+            scored.sort(key=lambda x: (-x[0], -x[1]))
+            return scored[0][2]
+    return None
 
 
 def _trace_steps(run_id: str, limit: int = 200) -> list:
     """Normalized per-step agent trace: [{step, thought, input, output, verdict, error}].
-    JSONL primary (richest, live), SQLite steps then events fallback. Fail-open -> []."""
+    JSONL for that run only, then SQLite for all alias ids. Fail-open → [] (never another run's log)."""
     def _head(code: str) -> str:
         for ln in (code or "").splitlines():
             if ln.strip() and not ln.strip().startswith("#"):
                 return ln.strip()
         return ""
+
+    allowed = set(_resolve_trace_run_ids(run_id))
     steps = []
     try:
         log = _find_run_log(run_id)
         if log:
+            # One geometry_planning_*.jsonl = one RLM session. File was already scoped by
+            # _find_run_log (alias or prompt). Internal RLM run_id ≠ forgecad-* workflow id —
+            # accept every execution_result in this file.
             for line in log.open(errors="ignore"):
                 try:
                     o = json.loads(line)
@@ -4545,17 +6382,20 @@ def _trace_steps(run_id: str, limit: int = 200) -> list:
     try:
         from temporal_harness import trace_store
         conn = trace_store.connect()
-        for r in trace_store.steps_for(conn, run_id):
-            code = (r.get("code") or "").strip()
-            steps.append({"step": r.get("step"), "thought": _head(code)[:160],
-                          "input": code[:6000], "output": str(r.get("output") or "")[:8000],
-                          "verdict": r.get("verdict"), "error": bool(r.get("has_error"))})
-        if steps:
-            return steps[-limit:]
-        for e in trace_store.events_for(conn, run_id):
-            steps.append({"step": e.get("step"), "thought": e.get("event_type") or "",
-                          "input": "", "output": str(e.get("detail") or ""),
-                          "verdict": e.get("verdict"), "error": False})
+        for rid in _resolve_trace_run_ids(run_id):
+            for r in trace_store.steps_for(conn, rid):
+                code = (r.get("code") or "").strip()
+                steps.append({"step": r.get("step"), "thought": _head(code)[:160],
+                              "input": code[:6000], "output": str(r.get("output") or "")[:8000],
+                              "verdict": r.get("verdict"), "error": bool(r.get("has_error"))})
+            if steps:
+                return steps[-limit:]
+            for e in trace_store.events_for(conn, rid):
+                steps.append({"step": e.get("step"), "thought": e.get("event_type") or "",
+                              "input": "", "output": str(e.get("detail") or ""),
+                              "verdict": e.get("verdict"), "error": False})
+            if steps:
+                return steps[-limit:]
     except Exception:
         pass
     return steps[-limit:]
@@ -4650,45 +6490,50 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    def _serve_plain_error(self, msg: str, code: int = 404):
+        """Plain-text error for fetch panels (never full HTML shell)."""
+        data = (msg or "error").encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
     def _serve_cqscript(self, run_id):
-        """Serve a run's whole-design CadQuery script as a .py download (guarded)."""
+        """Serve a run's whole-design CadQuery script as .py (alias-aware). Plain text on miss."""
         try:
-            from temporal_harness import trace_store
-            conn = trace_store.connect()
-            run = trace_store.get_run(conn, run_id)
+            run = _get_run_by_any_id(run_id)
             code = (run or {}).get("cadquery_code") or ""
             if not run or not str(code).strip():
-                self._send(_page("<p class='err'>no CadQuery script for this run</p>"), code=404)
+                self._serve_plain_error("no CadQuery script for this run", 404)
                 return
             data = str(code).encode("utf-8")
             fname = (_safe_label(run.get("title") or "forgecad_design") or "design") + ".py"
             self.send_response(200)
             self.send_header("Content-Type", "text/x-python; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+            self.send_header("Content-Disposition", f'inline; filename="{fname}"')
             self.end_headers()
             self.wfile.write(data)
-        except Exception:
+        except Exception as e:
             try:
-                self._send(_page("<p class='err'>error</p>"), code=500)
+                self._serve_plain_error(f"error: {e}", 500)
             except Exception:
                 pass
 
     def _serve_handoff(self, run_id):
-        """Serve a run's forgecad.handoff.v1 JSON as a download; generate on demand (build the plan
-        to get the exact trace) if it wasn't persisted. Guarded + fail-open."""
+        """Serve forgecad.handoff.v1 JSON; generate on demand if needed. Plain text on miss."""
         try:
-            from temporal_harness import trace_store
-            conn = trace_store.connect()
-            run = trace_store.get_run(conn, run_id)
+            run = _get_run_by_any_id(run_id)
             if not run:
-                self._send(_page("<p class='err'>no such run</p>"), code=404)
+                self._serve_plain_error("no such run", 404)
                 return
             payload = run.get("handoff_json")
             if not (payload and str(payload).strip()):
                 plan = run.get("plan_json")
                 if not isinstance(plan, dict):
-                    self._send(_page("<p class='err'>no plan to build a handoff from</p>"), code=404)
+                    self._serve_plain_error("no plan to build a handoff from", 404)
                     return
                 try:
                     from cad_kernel import kernel, handoff
@@ -4700,19 +6545,19 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     payload = None
             if not (payload and str(payload).strip()):
-                self._send(_page("<p class='err'>could not produce a handoff</p>"), code=404)
+                self._serve_plain_error("could not produce a handoff", 404)
                 return
             data = str(payload).encode("utf-8")
             fname = (_safe_label(run.get("title") or "forgecad_design") or "design") + ".handoff.json"
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+            self.send_header("Content-Disposition", f'inline; filename="{fname}"')
             self.end_headers()
             self.wfile.write(data)
-        except Exception:
+        except Exception as e:
             try:
-                self._send(_page("<p class='err'>error</p>"), code=500)
+                self._serve_plain_error(f"error: {e}", 500)
             except Exception:
                 pass
 
@@ -4726,7 +6571,7 @@ class Handler(BaseHTTPRequestHandler):
             token = None
         if not token:
             self._send(_page(_login_page_body("Could not start a session — please try again."),
-                             title="ForgeCAD — Log in", mode="product"))
+                             title="TrueSolids — Log in", mode="product"))
             return
         self.send_response(302)
         self.send_header("Location", nxt or "/studio")
@@ -4862,8 +6707,12 @@ class Handler(BaseHTTPRequestHandler):
             rid = urllib.parse.unquote(parsed.path[len("/api/trace/"):].strip("/"))
             try:
                 steps = _trace_steps(rid)
-                self._send(json.dumps({"ok": True, "run_id": rid, "steps": steps}).encode("utf-8"),
-                           content_type="application/json; charset=utf-8")
+                aliases = _resolve_trace_run_ids(rid)
+                self._send(json.dumps({
+                    "ok": True, "run_id": rid,
+                    "resolved_run_ids": aliases[:12],
+                    "steps": steps,
+                }).encode("utf-8"), content_type="application/json; charset=utf-8")
             except Exception as e:
                 self._send(json.dumps({"ok": False, "error": str(e), "steps": []}).encode("utf-8"),
                            content_type="application/json; charset=utf-8")
@@ -4871,17 +6720,39 @@ class Handler(BaseHTTPRequestHandler):
             self._send(json.dumps(_load_showcase()).encode("utf-8"),
                        content_type="application/json; charset=utf-8")
         elif parsed.path == "/api/params":
-            # Editable numeric params derived from a run's plan (for the result-page sliders).
+            # Editable numeric params — STRICTLY for the requested run_id (never "latest").
             try:
-                rid = (qs.get("run") or [None])[0]
-                plan = _load_run_plan(rid)
-                params = _extract_plan_params(plan) if isinstance(plan, dict) else []
-                obj = {"ok": bool(plan), "run_id": rid, "params": params,
-                       "title": (plan or {}).get("title") if isinstance(plan, dict) else None}
-                self._send(json.dumps(obj).encode("utf-8"),
-                           content_type="application/json; charset=utf-8")
+                rid = ((qs.get("run") or [None])[0] or "").strip()
+                if not rid:
+                    self._send(json.dumps({
+                        "ok": False, "run_id": "", "params": [], "plan_ready": False,
+                        "error": "run_id required",
+                    }).encode("utf-8"), content_type="application/json; charset=utf-8")
+                else:
+                    plan = _load_run_plan(rid)
+                    params = _extract_plan_params(plan) if isinstance(plan, dict) else []
+                    bbox = _load_measured_bbox(rid)
+                    obj = {
+                        "ok": bool(plan),
+                        "run_id": rid,
+                        "params": params,
+                        "plan_ready": bool(
+                            isinstance(plan, dict) and plan.get("primitives_sequence") is not None
+                        ),
+                        "title": (plan or {}).get("title") if isinstance(plan, dict) else None,
+                        "measured_bbox": bbox,
+                        "n_steps": len((plan or {}).get("primitives_sequence") or []) if plan else 0,
+                        "message": (
+                            None if plan else
+                            "Plan not ready for this run yet (still designing or no pipeline_state)."
+                        ),
+                    }
+                    self._send(json.dumps(obj, default=str).encode("utf-8"),
+                               content_type="application/json; charset=utf-8")
             except Exception as e:
-                self._send(json.dumps({"ok": False, "error": str(e), "params": []}).encode("utf-8"),
+                self._send(json.dumps({"ok": False, "error": str(e), "params": [],
+                                       "run_id": ((qs.get("run") or [""])[0] or ""),
+                                       "plan_ready": False}).encode("utf-8"),
                            content_type="application/json; charset=utf-8")
         elif parsed.path in ("/studio", "/design"):
             self._send(_studio_page())
@@ -4899,7 +6770,11 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/lab/status":
             self._send(_status_page(run_id=(qs.get("run") or [None])[0]))
         elif parsed.path == "/lab/review":
-            self._send(_review_page((qs.get("run") or [""])[0] or None))
+            self._send(_review_page(
+                (qs.get("run") or [""])[0] or None,
+                msg=(qs.get("msg") or [""])[0] or "",
+                show_all=((qs.get("show") or [""])[0] or "").lower() in ("all", "1", "true"),
+            ))
         elif parsed.path == "/lab/runs":
             self._send(_runs_page())
         elif parsed.path == "/lab/temporal":
@@ -4910,14 +6785,69 @@ class Handler(BaseHTTPRequestHandler):
             self._send(_analytics_page())
         elif parsed.path == "/lab/gallery":
             self._send(_gallery_page((qs.get("run") or ["current"])[0]))
+        elif parsed.path == "/lab/skills":
+            self._send(_skills_page(selected_id=(qs.get("id") or [None])[0]))
+        elif parsed.path == "/lab/primitives":
+            self._send(_primitives_page(selected=(qs.get("name") or [None])[0]))
         elif parsed.path == "/board":
             self._send(_board_page())
         elif parsed.path == "/memory":
             self._send(_memory_page(object_key=(qs.get("object_key") or [None])[0]))
+        elif parsed.path == "/skills":
+            self._send(_skills_page(selected_id=(qs.get("id") or [None])[0]))
+        elif parsed.path == "/primitives":
+            self._send(_primitives_page(selected=(qs.get("name") or [None])[0]))
+        elif parsed.path == "/api/primitives":
+            self._send(json.dumps(
+                _primitives_api_payload(name=(qs.get("name") or [None])[0]),
+                default=str).encode("utf-8"),
+                content_type="application/json; charset=utf-8")
+        elif parsed.path.startswith("/api/primitives/"):
+            pname = urllib.parse.unquote(parsed.path[len("/api/primitives/"):].strip("/"))
+            payload = _primitives_api_payload(name=pname)
+            code = 200 if payload.get("ok") else 404
+            self._send(json.dumps(payload, default=str).encode("utf-8"),
+                       code=code, content_type="application/json; charset=utf-8")
+        elif parsed.path == "/api/skills":
+            self._send(json.dumps(_skills_api_payload(), default=str).encode("utf-8"),
+                       content_type="application/json; charset=utf-8")
+        elif parsed.path.startswith("/api/skills/"):
+            sid = urllib.parse.unquote(parsed.path[len("/api/skills/"):].strip("/"))
+            payload = _skills_api_payload(sid)
+            code = 200 if payload.get("ok") else 404
+            self._send(json.dumps(payload, default=str).encode("utf-8"),
+                       code=code, content_type="application/json; charset=utf-8")
         elif parsed.path == "/api/structure/graph":
             try:
                 import structure_store as _ss
                 payload = _ss.graph_payload(object_key_filter=(qs.get("object_key") or [None])[0])
+                self._send(json.dumps(payload, default=str).encode("utf-8"),
+                           content_type="application/json; charset=utf-8")
+            except Exception as e:
+                self._send(json.dumps({"ok": False, "error": str(e)}).encode("utf-8"),
+                           code=500, content_type="application/json; charset=utf-8")
+        elif parsed.path == "/api/structure/hierarchy":
+            try:
+                import structure_store as _ss
+                level = (qs.get("level") or ["0"])[0]
+                payload = _ss.hierarchy_payload(
+                    level,
+                    object_key=(qs.get("object_key") or [None])[0],
+                    card_id=(qs.get("card_id") or [None])[0],
+                    role=(qs.get("role") or [None])[0],
+                )
+                self._send(json.dumps(payload, default=str).encode("utf-8"),
+                           content_type="application/json; charset=utf-8")
+            except Exception as e:
+                self._send(json.dumps({"ok": False, "error": str(e)}).encode("utf-8"),
+                           code=500, content_type="application/json; charset=utf-8")
+        elif parsed.path == "/api/structure/topology":
+            try:
+                import structure_store as _ss
+                payload = _ss.object_topology_graph(
+                    object_key=(qs.get("object_key") or [None])[0],
+                    card_id=(qs.get("card_id") or [None])[0],
+                )
                 self._send(json.dumps(payload, default=str).encode("utf-8"),
                            content_type="application/json; charset=utf-8")
             except Exception as e:
@@ -4946,7 +6876,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Location", "/studio")
                 self.end_headers()
                 return
-            self._send(_page(_login_page_body(), title="ForgeCAD — Log in", mode="product"))
+            self._send(_page(_login_page_body(), title="TrueSolids — Log in", mode="product"))
         elif parsed.path == "/auth/google/login":
             if not _oauth_enabled():
                 # Dev fallback: sign into a demo account so login → dashboard is demonstrable.
@@ -4975,19 +6905,19 @@ class Handler(BaseHTTPRequestHandler):
             saved = _parse_cookies(self).get(COOKIE_OAUTH_STATE)
             if not code or not state or state != saved:
                 self._send(_page(_login_page_body("Sign-in state mismatch — please try again."),
-                                 title="ForgeCAD — Log in", mode="product"))
+                                 title="TrueSolids — Log in", mode="product"))
                 return
             email = _oauth_exchange_google(code, _oauth_redirect_uri(self))
             if not email:
                 self._send(_page(_login_page_body("Google sign-in failed — please try again."),
-                                 title="ForgeCAD — Log in", mode="product"))
+                                 title="TrueSolids — Log in", mode="product"))
                 return
             self._login_and_redirect(email, "/studio")
             return
         elif parsed.path == "/register":
             if _auth_on():
                 self._send(_page(auth_pages.register_body() if auth_pages else "",
-                                 title="ForgeCAD — Register"))
+                                 title="TrueSolids — Register"))
             else:
                 self._send(_page("<p class='note'>Auth is off (<code>FORGECAD_AUTH=0</code>). "
                                  "Anyone can run designs as <code>default</code>.</p>"))
@@ -5007,14 +6937,29 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path in ("/home", "/me"):
             user = _current_user(self)
             if _auth_on() and user is None:
-                self._send(_page(_login_page_body("Please log in."), title="ForgeCAD — Log in",
+                self._send(_page(_login_page_body("Please log in."), title="TrueSolids — Log in",
                                  mode="product"))
             else:
                 uname = (user or {}).get("username") or "default"
-                summary = user_dashboard.user_summary(uname) if user_dashboard else {"username": uname}
+                # Fail-open: re-import if module was missing at process start
+                ud = user_dashboard
+                if ud is None:
+                    try:
+                        import user_dashboard as ud  # type: ignore
+                    except Exception:
+                        ud = None
+                summary = ud.user_summary(uname) if ud else {"username": uname, "n_runs": 0}
+                try:
+                    print(
+                        f"[ui] dashboard user={uname!r} scope={summary.get('scope')} "
+                        f"n_runs={summary.get('n_runs')} series={len(summary.get('series') or [])}",
+                        flush=True,
+                    )
+                except Exception:
+                    pass
                 inner = _dashboard_body(summary)
                 self._send(_console_shell(inner, active="home",
-                                          title="ForgeCAD — Dashboard", wide=True))
+                                          title="TrueSolids — Dashboard", wide=True))
         elif parsed.path == "/run":
             self._send(_result_page((qs.get("run") or [""])[0]))
         elif parsed.path == "/status":
@@ -5050,9 +6995,17 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/gallery":
             self._send(_gallery_page((qs.get("run") or [""])[0]))
         elif parsed.path == "/review":
-            self._send(_review_page((qs.get("run") or [""])[0] or None))
+            self._send(_review_page(
+                (qs.get("run") or [""])[0] or None,
+                msg=(qs.get("msg") or [""])[0] or "",
+                show_all=((qs.get("show") or [""])[0] or "").lower() in ("all", "1", "true"),
+            ))
         elif parsed.path == "/benchmark":
-            self._send(_benchmark_page())
+            # Benchmark product page removed — redirect to dashboard
+            self.send_response(302)
+            self.send_header("Location", "/home")
+            self.end_headers()
+            return
         elif parsed.path == "/cqscript":
             self._serve_cqscript((qs.get("run_id") or [""])[0])
         elif parsed.path == "/handoff":
@@ -5079,15 +7032,21 @@ class Handler(BaseHTTPRequestHandler):
                 payload = json.loads(raw or "{}")
                 run_id = (payload.get("run_id") or "").strip()
                 overrides = payload.get("params") or payload.get("overrides") or []
-                plan = _load_run_plan(run_id)
-                if not isinstance(plan, dict):
+                if not run_id:
                     self._send(json.dumps({"ok": False, "verdict": "FAIL",
-                                           "error": "no plan for this run"}).encode("utf-8"),
+                                           "error": "run_id required"}).encode("utf-8"),
+                               content_type="application/json; charset=utf-8")
+                    return
+                plan = _load_run_plan(run_id)
+                if not isinstance(plan, dict) or not plan.get("primitives_sequence"):
+                    self._send(json.dumps({"ok": False, "verdict": "FAIL",
+                                           "error": "no plan for this run (not ready or missing)"}).encode("utf-8"),
                                content_type="application/json; charset=utf-8")
                     return
                 edited = _apply_plan_params(plan, overrides)
                 save = self.path.startswith("/api/save_variant")
                 result = _rebuild_and_export(edited, run_id, save=save)
+                result["run_id"] = run_id
                 self._send(json.dumps(result, default=str).encode("utf-8"),
                            content_type="application/json; charset=utf-8")
             except Exception as e:
@@ -5106,7 +7065,7 @@ class Handler(BaseHTTPRequestHandler):
             u = auth_store.authenticate(user, pw) if auth_store else None
             if not u:
                 self._send(_page(auth_pages.login_body("Invalid username or password.", nxt),
-                                 title="ForgeCAD — Login"))
+                                 title="TrueSolids — Login"))
                 return
             tok = auth_store.create_session(u)
             body = _page(f"<meta http-equiv='refresh' content='0;url={html.escape(nxt)}'>"
@@ -5126,9 +7085,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 auth_store.create_user(user, pw)
                 self._send(_page(auth_pages.login_body("Account created — log in.", "/"),
-                                 title="ForgeCAD — Login"))
+                                 title="TrueSolids — Login"))
             except Exception as e:
-                self._send(_page(auth_pages.register_body(str(e)), title="ForgeCAD — Register"))
+                self._send(_page(auth_pages.register_body(str(e)), title="TrueSolids — Register"))
             return
         if self.path.startswith("/api/runs/clear-stale") or self.path.startswith("/runs/clear-stale"):
             # Free capacity: cancel ghost actives (or mark done if disk finished).
@@ -5151,7 +7110,7 @@ class Handler(BaseHTTPRequestHandler):
                     f"<p>{len(cleared)} slot(s) released.</p>"
                     f"<pre class='box'>{html.escape(json.dumps(cleared, indent=2))}</pre>"
                     f"<p><a href='/'>New design →</a> · <a href='/board'>Board</a></p>",
-                    title="ForgeCAD — Slots cleared"))
+                    title="TrueSolids — Slots cleared"))
             else:
                 self._send(json.dumps({"ok": True, "cleared": cleared}).encode(),
                            content_type="application/json; charset=utf-8")
@@ -5167,7 +7126,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/review"):
             if _auth_on() and _current_user(self) is None:
                 self._send(_page(auth_pages.login_body("Log in to review.", "/review"),
-                                 title="ForgeCAD — Login"))
+                                 title="TrueSolids — Login"))
                 return
             length = int(self.headers.get("Content-Length", 0))
             data = urllib.parse.parse_qs(self.rfile.read(length).decode("utf-8"))
@@ -5175,14 +7134,66 @@ class Handler(BaseHTTPRequestHandler):
             decision = (data.get("decision", [""])[0]).strip()
             notes = (data.get("notes", [""])[0]).strip()
             if not run_key or not decision or review_store is None:
-                self._send(_review_page(msg="Missing run_key or decision."))
+                self.send_response(302)
+                self.send_header("Location", "/review?msg=" + urllib.parse.quote("Missing run_key or decision."))
+                self.end_headers()
                 return
             try:
                 pkg = review_store.decide(run_key, decision, notes)
                 lab = review_store.product_label(pkg)
-                self._send(_review_page(run_key, msg=f"Recorded: {lab.get('label')}"))
+                hs = (pkg.get("human_status") or "").lower()
+                title = str(pkg.get("title") or pkg.get("prompt") or run_key)[:60]
+                if hs == "approved":
+                    flash = f"Approved — left queue · in Gallery: {title}"
+                elif hs == "rejected":
+                    flash = f"Rejected — left queue: {title}"
+                else:
+                    flash = f"Recorded: {lab.get('label') or decision}"
+                # PRG: land on pending queue (decided item is gone)
+                self.send_response(303)
+                self.send_header(
+                    "Location",
+                    "/review?msg=" + urllib.parse.quote(flash),
+                )
+                self.end_headers()
             except Exception as e:
-                self._send(_review_page(run_key, msg=f"Error: {e}"))
+                self.send_response(302)
+                self.send_header(
+                    "Location",
+                    "/review?msg=" + urllib.parse.quote(f"Error: {e}"),
+                )
+                self.end_headers()
+            return
+        if self.path.startswith("/api/gallery/remove") or self.path.startswith("/gallery/remove"):
+            if _auth_on() and _current_user(self) is None:
+                self._send(json.dumps({"ok": False, "error": "auth required"}).encode("utf-8"),
+                           code=401, content_type="application/json; charset=utf-8")
+                return
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+                raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+                ctype = (self.headers.get("Content-Type") or "").lower()
+                card_id = ""
+                if "application/json" in ctype or (raw or "").strip().startswith("{"):
+                    try:
+                        payload = json.loads(raw or "{}")
+                    except Exception:
+                        payload = {}
+                    card_id = str(payload.get("id") or payload.get("card_id") or "").strip()
+                else:
+                    data = urllib.parse.parse_qs(raw)
+                    card_id = (data.get("id") or data.get("card_id") or [""])[0].strip()
+                if not card_id:
+                    self._send(json.dumps({"ok": False, "error": "id required", "removed": 0}).encode("utf-8"),
+                               content_type="application/json; charset=utf-8")
+                    return
+                import gallery_store as _gs
+                result = _gs.remove_gallery_card(card_id)
+                self._send(json.dumps(result, default=str).encode("utf-8"),
+                           content_type="application/json; charset=utf-8")
+            except Exception as e:
+                self._send(json.dumps({"ok": False, "error": str(e), "removed": 0}).encode("utf-8"),
+                           code=500, content_type="application/json; charset=utf-8")
             return
         if self.path.startswith("/clarify"):
             fs = cgi.FieldStorage(fp=self.rfile, headers=self.headers,
@@ -5228,7 +7239,7 @@ class Handler(BaseHTTPRequestHandler):
             sess = _current_user(self)
             if _auth_on() and sess is None:
                 self._send(_page(auth_pages.login_body("Log in to start a run.", "/"),
-                                 title="ForgeCAD — Login"))
+                                 title="TrueSolids — Login"))
                 return
             if _auth_on() and sess:
                 user_id = sess.get("username") or "default"
@@ -5242,7 +7253,7 @@ class Handler(BaseHTTPRequestHandler):
                 if q and a:
                     established_qa.append({"question": q, "answer": a})
             if _run_is_busy():
-                self._send(_page(_capacity_error_html(), title="ForgeCAD — Capacity"))
+                self._send(_page(_capacity_error_html(), title="TrueSolids — Capacity"))
                 return
 
             # Never submit durable runs into a dual/foreign Temporal stack — ghost "running"
@@ -5308,7 +7319,7 @@ class Handler(BaseHTTPRequestHandler):
                 f"(<a href='{html.escape(run_link)}'>{html.escape(run_link)}</a>).</p>"
                 f"<p class='note'><a href='{html.escape(eng)}'>Engineering live view</a> · "
                 f"<a href='/board'>All jobs board</a></p></div>",
-                title="ForgeCAD — Started", mode="product"))
+                title="TrueSolids — Started", mode="product"))
         else:
             self._send(_home())
 
@@ -5336,7 +7347,7 @@ def main():
     except Exception as e:
         print(f"[ui] reattach skipped: {e}", flush=True)
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"ForgeCAD UI running at http://127.0.0.1:{port}/  (local only; Ctrl+C to stop)", flush=True)
+    print(f"TrueSolids UI running at http://127.0.0.1:{port}/  (local only; Ctrl+C to stop)", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
