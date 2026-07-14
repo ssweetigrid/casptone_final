@@ -1675,61 +1675,58 @@ def _skills_page(selected_id: str = None) -> bytes:
 
 
 def _memory_page(object_key: str = None) -> bytes:
-    """Hierarchical structure memory: object types → cards → parts → primitives."""
+    """Knowledge Graph: host structure cards as a focus-and-expand network."""
+    n_cards = 0
+    n_approved = 0
     try:
         import structure_store as _ss
         summ = _ss.summary()
-        learn = _ss.learning_report()
+        n_cards = int(summ.get("n_cards") or 0)
+        n_approved = int(summ.get("n_human_approved") or 0)
     except Exception as e:
         return _console_shell(
             f"<h1>Knowledge Graph</h1><p class='err'>structure_store unavailable: "
             f"{html.escape(str(e))}</p>",
             active="memory", title="TrueSolids — Knowledge Graph", wide=True)
 
-    hit = learn.get("hit_rate", 0)
-    try:
-        hit_pct = f"{round(float(hit) * 100)}%"
-    except Exception:
-        hit_pct = str(hit)
-
-    kpis = f"""
-<div class="op-kpis op-kpis-sm">
-  <div class="op-kpi"><div class="op-kpi-v">{summ.get('n_cards', 0)}</div><div class="op-kpi-l">Structure cards</div></div>
-  <div class="op-kpi accent"><div class="op-kpi-v">{html.escape(hit_pct)}</div><div class="op-kpi-l">Seed hit rate</div></div>
-  <div class="op-kpi"><div class="op-kpi-v">{learn.get('avg_iters_seed') if learn.get('avg_iters_seed') is not None else '—'}</div>
-    <div class="op-kpi-l">Avg iter (seeded)</div></div>
-  <div class="op-kpi"><div class="op-kpi-v">{learn.get('avg_iters_cold') if learn.get('avg_iters_cold') is not None else '—'}</div>
-    <div class="op-kpi-l">Avg iter (cold)</div></div>
-  <div class="op-kpi ok"><div class="op-kpi-v">{summ.get('n_human_approved', 0)}</div><div class="op-kpi-l">Human-approved</div></div>
+    # Honest chrome only — no seed-hit / avg-iter claims without a defended eval base
+    head = f"""
+<div class="kg-page-head">
+  <div>
+    <h1 class="kg-page-title">Knowledge Graph</h1>
+    <p class="note kg-page-sub">{n_cards} structure card{'s' if n_cards != 1 else ''} from host-extracted plans
+    · {n_approved} human-approved</p>
+  </div>
 </div>
 """
     body = f"""
 
-{kpis}
+{head}
 <div class="struct-toolbar">
-  <button type="button" class="op-btn-ghost" id="struct-back">← Back</button>
+  <button type="button" class="op-btn-ghost" id="struct-back" title="Zoom out one level">← Back</button>
   <button type="button" class="op-btn-ghost" id="struct-all">All</button>
   <nav class="struct-crumb" id="struct-crumb" aria-label="Breadcrumb"></nav>
   <span class="spacer"></span>
-  <span class="note">Click a node to reveal the next layer</span>
+  <span class="note" id="struct-hint">Click a node to focus · neighbors expand · Esc zooms out</span>
 </div>
 <div class="struct-layout">
-  <div class="struct-canvas op-card" id="struct-graph">
+  <div class="struct-canvas op-card kg-canvas-host" id="struct-graph">
     <p class="note op-loading">Loading knowledge graph…</p>
   </div>
   <aside class="struct-side op-card" id="struct-detail">
-    <span class="note">Select a node to inspect topology.</span>
+    <span class="note">Select a node to inspect parts and mates.</span>
   </aside>
 </div>
 <details class="op-footnote">
   <summary>How the knowledge graph works</summary>
   <p class="note">Host extracts structure cards from GeometryPlans (parts + attach mates) — not NLP.
-  Freeform code is never seeded. Approve in Review promotes confidence.</p>
+  Freeform code is never seeded. Approve in Review promotes confidence. Click a node to pan/zoom;
+  adjacent roles stay bright, distant nodes fade.</p>
 </details>
 """
     return _console_shell(
         body, active="memory", title="TrueSolids — Knowledge Graph", wide=True,
-        extra_js='<script defer src="/static/structure.js?v=3"></script>',
+        extra_js='<script defer src="/static/structure.js?v=9"></script>',
     )
 
 
@@ -2106,7 +2103,7 @@ def _page(body: str, *, wide: bool = False, full: bool = False, title: str = "Tr
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Syne:wght@500;600;700;800&family=Geist:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/forgecad.css">
+<link rel="stylesheet" href="/static/forgecad.css?v=kg-legend-2">
 {viewer_js}
 <script defer src="/static/forgecad.js"></script>
 </head>
@@ -2193,7 +2190,7 @@ def _console_shell(body: str, *, active: str = "", title: str = "TrueSolids",
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Syne:wght@500;600;700;800&family=Geist:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="/static/forgecad.css">
+<link rel="stylesheet" href="/static/forgecad.css?v=kg-legend-3">
 {viewer_js}
 <script defer src="/static/forgecad.js"></script>
 <script defer src="/static/console.js"></script>

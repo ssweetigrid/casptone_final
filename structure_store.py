@@ -66,11 +66,21 @@ _ROLE_ALIASES = {
     "impeller": "impeller", "bore": "bore", "shaft": "shaft",
 }
 
+# Longer / multiword keys first so "laptop stand" wins over bare "stand" if we add phrases later.
 _OBJECT_KEYS = (
-    "impeller", "chair", "stool", "bottle", "bracket", "gear", "mug", "cup",
-    "mouse", "flange", "turbine", "propeller", "fan", "shaft", "nozzle", "valve",
-    "bicycle", "table", "desk", "lamp", "bag", "helicopter", "plate", "adapter",
+    "headphone", "headphones", "impeller", "laptop", "stand", "chair", "stool",
+    "bottle", "bracket", "gear", "mug", "cup", "mouse", "flange", "turbine",
+    "propeller", "fan", "shaft", "nozzle", "valve", "bicycle", "table", "desk",
+    "lamp", "bag", "helicopter", "plate", "adapter", "widget", "gauge",
+    "container", "mount",
 )
+# Last-token fallback must not use these (→ "Industry Standard …" became "standard")
+_OBJECT_KEY_STOPWORDS = frozenset({
+    "a", "an", "the", "and", "or", "of", "with", "without", "for", "to", "in",
+    "on", "by", "from", "standard", "industry", "industrial", "simple", "basic",
+    "custom", "design", "model", "assembly", "part", "parts", "new", "test",
+    "demo", "direct", "mode", "v1", "v2", "v3", "mm", "inch", "inches",
+})
 
 _MODIFIERS = {"fillet", "chamfer", "shell"}
 
@@ -112,11 +122,22 @@ def normalize_role(name: Optional[str], part: Optional[str] = None) -> str:
 
 
 def object_key(title: Optional[str], prompt: Optional[str] = None) -> str:
+    """Coarse family label for clustering designs in the Knowledge Graph.
+
+    Prefer known product keywords in title/prompt. Fallback: last content word
+    (not stopwords like 'standard'). Example: 'Foldable Laptop Stand' → 'stand'
+    (or 'laptop' if listed first when both match — see key order / first hit).
+    """
     text = f"{title or ''} {prompt or ''}".lower()
-    for kw in _OBJECT_KEYS:
+    # Prefer longer keys first when both match (e.g. headphone before phone)
+    keys_sorted = sorted(_OBJECT_KEYS, key=lambda k: (-len(k), k))
+    for kw in keys_sorted:
         if kw in text:
             return kw
     words = re.findall(r"[a-z0-9]+", text)
+    for w in reversed(words):
+        if w not in _OBJECT_KEY_STOPWORDS and len(w) >= 3:
+            return w[:24]
     return (words[-1] if words else "object")[:24]
 
 
@@ -1227,8 +1248,8 @@ def hierarchy_payload(
         if not ok:
             return {"ok": False, "error": "object_key required for level 1", "level": 1}
         breadcrumb.append({"level": 1, "label": ok, "params": {"object_key": ok}})
-        group = [c for c in cards if (c.get("object_key") or "") == ok
-                 or ok.lower() in (c.get("title") or "").lower()]
+        # Exact object_key only — substring title match mixed unrelated designs
+        group = [c for c in cards if (c.get("object_key") or "") == ok]
         nodes = []
         for c in group:
             topo = c.get("topology") or {}
@@ -1311,12 +1332,54 @@ def hierarchy_payload(
             },
         }
 
-    # level 3 — primitives for a part role
-    if not cid or not role_f:
-        return {"ok": False, "error": "card_id and role required for level 3", "level": 3}
-    card = load_card(cid)
-    if not card:
-        return {"ok": False, "error": f"card not found: {cid}", "level": 3}
+    # level 3 — primitives for a part role (fail-soft: never hard-error the UI canvas)
+    if not role_f:
+        return {
+            "ok": True, "level": 3, "level_name": "primitives", "nodes": [], "n_nodes": 0,
+            "detail": {"warning": "Select a part role first."},
+            "breadcrumb": breadcrumb,
+        }
+    card = load_card(cid) if cid else None
+    # If role not on this card, search siblings under object_key (merged graph mis-picks)
+    part = None
+    if card:
+        for p in (card.get("topology") or {}).get("parts") or []:
+            if (p.get("role") or "") == role_f:
+                part = p
+                break
+    if part is None:
+        for c in cards:
+            cok = (c.get("object_key") or "").strip()
+            if ok and cok and cok != ok:
+                continue
+            for p in (c.get("topology") or {}).get("parts") or []:
+                if (p.get("role") or "") == role_f:
+                    part = p
+                    card = c
+                    cid = c.get("card_id") or cid
+                    ok = ok or cok
+                    break
+            if part is not None:
+                break
+    if not card or part is None:
+        return {
+            "ok": True,
+            "level": 3,
+            "level_name": "primitives",
+            "nodes": [],
+            "n_nodes": 0,
+            "role": role_f,
+            "card_id": cid,
+            "object_key": ok,
+            "breadcrumb": breadcrumb + (
+                [{"level": 3, "label": role_f, "params": {"role": role_f}}] if role_f else []
+            ),
+            "detail": {
+                "warning": f"No design in memory currently lists part role “{role_f}”.",
+                "role": role_f,
+            },
+            "mates": [],
+        }
     ok = ok or (card.get("object_key") or "")
     breadcrumb.append({"level": 1, "label": ok or "objects", "params": {"object_key": ok}})
     breadcrumb.append({
@@ -1330,13 +1393,6 @@ def hierarchy_payload(
         "params": {"object_key": ok, "card_id": cid, "role": role_f},
     })
     topo = card.get("topology") or {}
-    part = None
-    for p in topo.get("parts") or []:
-        if (p.get("role") or "") == role_f:
-            part = p
-            break
-    if part is None:
-        return {"ok": False, "error": f"role not found: {role_f}", "level": 3}
     prims = part.get("primitive_types") or []
     nodes = []
     for i, pt in enumerate(prims):
@@ -1452,6 +1508,7 @@ def object_topology_graph(object_key: str = None, card_id: str = None) -> dict:
             chosen = [c]
             ok = ok or (c.get("object_key") or "")
     elif ok:
+        # Exact key only (do not substring-match titles — mixes chair/stand/etc.)
         chosen = [c for c in cards if (c.get("object_key") or "") == ok]
     else:
         return {"ok": False, "error": "object_key or card_id required"}
@@ -1464,19 +1521,19 @@ def object_topology_graph(object_key: str = None, card_id: str = None) -> dict:
             "nodes": [],
             "edges": [],
             "cards": [],
+            "role_cards": {},
             "n_nodes": 0,
             "n_edges": 0,
         }
 
-    # role aggregation
-    roles: Dict[str, dict] = {}
-    edge_keys = set()
-    edges_out = []
+    # Summaries for all cards under this type; map each role → owning card_ids
     card_summaries = []
+    role_cards: Dict[str, List[str]] = {}
     for c in chosen:
         topo = c.get("topology") or {}
+        ccid = c.get("card_id") or ""
         card_summaries.append({
-            "card_id": c.get("card_id"),
+            "card_id": ccid,
             "title": c.get("title"),
             "confidence": c.get("confidence"),
             "human_approved": bool(c.get("human_approved")),
@@ -1488,6 +1545,32 @@ def object_topology_graph(object_key: str = None, card_id: str = None) -> dict:
             "constraints": c.get("constraints") or [],
         })
         for p in topo.get("parts") or []:
+            role = (p.get("role") or "part").strip() or "part"
+            role_cards.setdefault(role, [])
+            if ccid and ccid not in role_cards[role]:
+                role_cards[role].append(ccid)
+
+    # Default: one design only (avoid merged role soup that caused "role not found")
+    # Explicit card_id still selects that design.
+    if not cid and len(chosen) > 1:
+        # Prefer human-approved, else first
+        primary = next((c for c in chosen if c.get("human_approved")), chosen[0])
+        graph_src = [primary]
+        default_card = primary.get("card_id")
+        merged = False
+        multi = True
+    else:
+        graph_src = chosen
+        default_card = cid or (chosen[0].get("card_id") if chosen else None)
+        merged = False
+        multi = len(chosen) > 1
+
+    roles: Dict[str, dict] = {}
+    edge_keys = set()
+    edges_out = []
+    for c in graph_src:
+        topo = c.get("topology") or {}
+        for p in topo.get("parts") or []:
             role = p.get("role") or "part"
             ent = roles.setdefault(role, {
                 "id": f"role:{role}",
@@ -1498,6 +1581,7 @@ def object_topology_graph(object_key: str = None, card_id: str = None) -> dict:
                 "primitive_types": set(),
                 "freeform": False,
                 "color": _role_color(role),
+                "card_ids": list(role_cards.get(role) or []),
             })
             ent["count"] += int(p.get("count") or 1)
             for pt in (p.get("primitive_types") or []):
@@ -1542,18 +1626,21 @@ def object_topology_graph(object_key: str = None, card_id: str = None) -> dict:
             "n_primitives": len(ent["primitive_types"]),
             "freeform": ent["freeform"],
             "color": ent["color"],
+            "card_ids": ent.get("card_ids") or role_cards.get(role) or [],
         })
 
-    primary = chosen[0]
+    primary = graph_src[0]
     return {
         "ok": True,
         "object_key": ok,
         "object_color": _object_color(ok),
-        "card_id": cid or (primary.get("card_id") if len(chosen) == 1 else None),
-        "merged": len(chosen) > 1 and not cid,
+        "card_id": default_card,
+        "merged": merged,
+        "multi_design": multi,
         "n_cards": len(chosen),
         "cards": card_summaries,
-        "title": primary.get("title") if len(chosen) == 1 else f"{ok} ({len(chosen)} designs)",
+        "role_cards": role_cards,
+        "title": primary.get("title") if len(graph_src) == 1 else f"{ok} ({len(chosen)} designs)",
         "assembly_kind": primary.get("assembly_kind"),
         "constraints": primary.get("constraints") or [],
         "build_outline": primary.get("build_outline") or [],
@@ -1575,8 +1662,7 @@ def graph_payload(object_key_filter: str = None) -> dict:
     cards = list_cards()
     if object_key_filter:
         okf = object_key_filter.lower().strip()
-        cards = [c for c in cards if (c.get("object_key") or "") == okf
-                 or okf in (c.get("title") or "").lower()]
+        cards = [c for c in cards if (c.get("object_key") or "") == okf]
 
     nodes = []
     edges = []
